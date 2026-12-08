@@ -1,4 +1,3 @@
-/* Console root surface & scrollable page container with balanced spacing. */
 .sf-main[data-role='herd.console'] {
   background: var(--panel);
 }
@@ -11,13 +10,11 @@
   gap: 8px;
 }
 
-/* Header separation hairline. */
 .sf-main[data-role='herd.console'] [data-role='herd.head'] {
   padding-bottom: 6px;
   border-bottom: 1px solid var(--l1);
 }
 
-/* Summary tiles sit directly on the page: separators, never a card. */
 .sf-main[data-role='herd.console'] .sf-stats[data-role='herd.stats'],
 .sf-main[data-role='herd.console'] .sf-stats[data-role='herd.stats-compact'] {
   box-sizing: border-box;
@@ -71,9 +68,6 @@
   padding: 0;
 }
 
-/* Full-width table on the page; the leading rule keeps the selection bar
-   aligned with the page gutter instead of inside a card. */
-
 .sf-main[data-role='herd.console'] .sf-tbl {
   margin-left: 0;
   margin-right: 0;
@@ -110,7 +104,6 @@
   border-left-color: var(--accent);
 }
 
-/* Elevated detail inspector card and separated action bar. */
 .sf-main[data-role='herd.console'] [data-role='herd.detail'] {
   background: var(--card);
   border: 1px solid var(--l2);
@@ -123,7 +116,6 @@
   margin-top: 2px;
 }
 
-/* Logs card: wrap header meta & actions cleanly on narrow widths; code-tinted log box. */
 .sf-main[data-role='herd.console'] [data-role='herd.logs'] .sf-card-head {
   flex-wrap: wrap;
   row-gap: 4px;
@@ -153,14 +145,12 @@
   border-bottom: 0;
 }
 
-/* Compact dock bar anchored to the bottom hairline. */
 .sf-dock[data-role='herd.dock'] {
   background: var(--panel);
   border-top: 1px solid var(--l1);
   padding: 6px 16px !important;
 }
 
-/* Head controls keep keycaps out of the way until hover or keyboard focus. */
 .sf-main[data-role='herd.console'] [data-role='herd.head'] .sf-button .kbd {
   opacity: 0;
   transition: opacity 120ms ease;

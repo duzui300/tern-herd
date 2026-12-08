@@ -1,5 +1,4 @@
 --!strict
--- Pure domain model for terminal tree, filtering, search, sorting, counts, and layout.
 
 local common = require("./common")
 
@@ -303,7 +302,7 @@ function M.build_rows(
 		end
 	end
 
-	local collapsed_map = opts.collapsed
+	local collapsed_map = if query == "" then opts.collapsed else nil
 	local out: { Row } = {}
 	local seen: { [string]: boolean } = {}
 
@@ -391,21 +390,6 @@ local function walk_tree_order(
 	end
 	for _, t in terms do
 		walk(t)
-	end
-	return out
-end
-
-function M.needs_targets(
-	terms: { common.Term },
-	by_addr: { [string]: common.Term },
-	kids: { [string]: { string } }
-): { common.Term }
-	local ordered = walk_tree_order(terms, by_addr, kids)
-	local out: { common.Term } = {}
-	for _, t in ordered do
-		if M.matches("needs", t) then
-			table.insert(out, t)
-		end
 	end
 	return out
 end

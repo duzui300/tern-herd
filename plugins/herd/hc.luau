@@ -1,5 +1,4 @@
 --!strict
--- Typed herdr-core (hc) CLI adapter: binary resolution, argv builders, and JSON parsers.
 
 local common = require("./common")
 
@@ -91,18 +90,19 @@ local function load_kv_hc(): string?
 end
 
 local function build_candidates(): { string }
+	if common.HC[1] and common.HC[1] ~= "" and common.HC[1] ~= "hc" then
+		return { common.HC[1] }
+	end
 	local out: { string } = {}
 	local function add(candidate: string?)
 		if candidate and candidate ~= "" and not table.find(out, candidate) then
 			table.insert(out, candidate)
 		end
 	end
-	-- Keep common.HC[1] first so harness-pinned test binaries win over cached KV paths.
-	add(common.HC[1])
 	add(hc_path)
 	add(load_kv_hc())
-	for i = 2, #common.HC do
-		add(common.HC[i])
+	for _, candidate in common.HC do
+		add(candidate)
 	end
 	return out
 end
@@ -113,7 +113,7 @@ end
 
 function M.run(args: { string }, timeout_ms: number, done: RunDone): string?
 	local candidates = build_candidates()
-	local last_err = "hc is not on this machine's PATH (tried " .. table.concat(common.HC, ", ") .. ")"
+	local last_err = "hc is not on this machine's PATH (tried " .. table.concat(candidates, ", ") .. ")"
 
 	local function try_from(start_index: number): string?
 		for i = start_index, #candidates do
@@ -400,11 +400,14 @@ function M.read_args(addr: string, lines: number): { string }
 end
 
 function M.send_args(addr: string, text: string): { string }
+	if string.sub(text, 1, 1) == "-" then
+		return { "send", addr, "--", text }
+	end
 	return { "send", addr, text }
 end
 
 function M.keys_args(addr: string, keys: { string }): { string }
-	local args: { string } = { "keys", addr }
+	local args: { string } = { "keys", addr, "--" }
 	for _, k in keys do
 		table.insert(args, k)
 	end
@@ -424,7 +427,7 @@ function M.rm_args(addr: string): { string }
 end
 
 function M.label_args(addr: string, pairs: { string }): { string }
-	local args: { string } = { "label", addr }
+	local args: { string } = { "label", addr, "--" }
 	for _, pair in pairs do
 		table.insert(args, pair)
 	end
@@ -445,8 +448,11 @@ function M.run_agent_args(opts: { name: string, cwd: string?, run: string?, comm
 		table.insert(args, "--label")
 		table.insert(args, "run=" .. opts.run)
 	end
-	for _, part in opts.command do
-		table.insert(args, part)
+	if #opts.command > 0 then
+		table.insert(args, "--")
+		for _, part in opts.command do
+			table.insert(args, part)
+		end
 	end
 	return args
 end

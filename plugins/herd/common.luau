@@ -6,8 +6,6 @@ local M = {}
 M.KIND = "herd.herd"
 M.OPEN_ACTION = "plugin.herd.open"
 
--- Agent CLIs the Herd console can start through hc, in menu order. `args`
--- follow the program (Codex needs --no-daemon to keep its commands in hc).
 export type AgentOption = {
 	id: string,
 	label: string,
@@ -20,6 +18,7 @@ export type AgentOption = {
 M.AGENTS = {
 	{ id = "omp", label = "omp", command = "omp", icon = "app-omp", detail = "omp" },
 	{ id = "claude", label = "Claude Code", command = "claude", icon = "app-claude", detail = "claude" },
+	-- Codex needs --no-daemon to keep its commands in hc.
 	{ id = "codex", label = "Codex", command = "codex", args = { "--no-daemon" }, icon = "app-codex", detail = "codex --no-daemon" },
 	{ id = "agy", label = "Antigravity", command = "agy", icon = "provider-google", detail = "agy" },
 	{ id = "pi", label = "Pi", command = "pi", icon = "pi-mark", detail = "pi" },
@@ -109,7 +108,6 @@ export type Term = {
 	reason: string?,
 }
 
--- `hc` by name first, then common Windows and POSIX install locations.
 local home = tern.getenv("HOME") or tern.getenv("USERPROFILE")
 local local_appdata = tern.getenv("LOCALAPPDATA")
 M.HOME = home
@@ -135,8 +133,6 @@ M.KV_HC = "hc_path"
 M.KV_SCOPES = "recent_scopes"
 M.KV_PANE_SCOPES = "pane_scopes"
 
--- The first PATH entry holding `name`, or nil. Windows tries PATHEXT
--- suffixes; a name with a separator is taken as a path.
 function M.find_executable(name: string): string?
 	if name == "" then return nil end
 	if string.find(name, "[/\\]") then
@@ -207,13 +203,11 @@ export type WindowRequest = {
 }
 
 function M.is_windows_path(path: string): boolean
-	return string.match(path, "^%a:[/\\]") ~= nil
+	return string.match(path, "^%a:[/\\]") ~= nil or string.match(path, "^\\\\[^\\]+\\[^\\]+") ~= nil
 end
 
 function M.is_absolute(path: string): boolean
-	return string.sub(path, 1, 1) == "/"
-		or M.is_windows_path(path)
-		or string.match(path, "^\\\\[^\\]+\\[^\\]+") ~= nil
+	return string.sub(path, 1, 1) == "/" or M.is_windows_path(path)
 end
 
 function M.utf8_truncate_middle(s: string, max_chars: number): string
@@ -275,7 +269,6 @@ function M.split_parent_leaf(path: string): (string?, string?)
 	return dir, leaf
 end
 
--- Quotes one command argument for POSIX shells or Windows PowerShell/cmd.
 function M.quote(s: string, windows: boolean?): string
 	if windows then
 		if string.match(s, "^[%w%-%._/=:@\\]+$") then

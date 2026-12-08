@@ -170,7 +170,7 @@ local function refocus(cx: WindowCx?, fallback: WindowCx, block: number)
 	pcall(function() fcx.layout:focus(block) end)
 end
 
-local function split_argv(input: string): { string }
+local function split_argv(input: string): ({ string }?, string?)
 	local out: { string } = {}
 	local cur = ""
 	local quote: string? = nil
@@ -183,8 +183,13 @@ local function split_argv(input: string): { string }
 			if ch == quote then
 				quote = nil
 			elseif ch == "\\" and quote == '"' and i < len then
-				i += 1
-				cur ..= string.sub(input, i, i)
+				local next_ch = string.sub(input, i + 1, i + 1)
+				if next_ch == '"' or next_ch == "\\" then
+					i += 1
+					cur ..= next_ch
+				else
+					cur ..= ch
+				end
 			else
 				cur ..= ch
 			end
@@ -203,10 +208,13 @@ local function split_argv(input: string): { string }
 		end
 		i += 1
 	end
+	if quote ~= nil then
+		return nil, "Unclosed quote in command"
+	end
 	if has_token or #cur > 0 then
 		table.insert(out, cur)
 	end
-	return out
+	return out, nil
 end
 
 local function tile_watchers(cx: WindowCx)
@@ -214,6 +222,13 @@ local function tile_watchers(cx: WindowCx)
 	if herd == nil then
 		cx:toast("info", "No Herd console open in this session", nil)
 		return
+	end
+	if herd.parked then
+		local uok, uerr = cx.layout:unpark(herd.pane, { focus = false })
+		if not uok then
+			cx:toast("error", "Could not unpark the Herd console", uerr)
+			return
+		end
 	end
 	local panes, why = viewers.list_session(cx, herd.pane, "read")
 	if why then
@@ -228,7 +243,11 @@ local function tile_watchers(cx: WindowCx)
 		local only = panes[1]
 		local info = cx.session:pane(only)
 		if info and info.parked then
-			cx.layout:unpark(only)
+			local ok, err = cx.layout:unpark(only)
+			if not ok then
+				cx:toast("error", "Could not unpark Herd Watch viewer", err)
+				return
+			end
 		end
 		cx.layout:focus(only)
 		cx:toast("info", "Focused the only open Herd Watch viewer", nil)
@@ -265,6 +284,16 @@ if tern.files and tern.files.button then
 			local root = files.root
 			if root == nil or root == "" or not common.is_absolute(root) then
 				cx:toast("info", "No folder is open in the Files pane", nil)
+				return
+			end
+			local current = cx.hosts:current()
+			if files.host ~= "" and current and files.host ~= current.name
+				and not (current.kind == "local" and files.host == "local") then
+				cx:toast("error", "Files folder belongs to a different host", "Switch to " .. files.host .. " or open a local folder.")
+				return
+			end
+			if current and current.kind == "local" and tern.runtime.os == "windows" and not common.is_windows_path(root) then
+				cx:toast("error", "Files folder is not a local Windows path", root)
 				return
 			end
 			open_herd(cx, "herd_start_in_dir=" .. tern.json.encode({ cwd = root }))
@@ -316,8 +345,6 @@ local function choose_scope(cx: WindowCx, block: number, request: common.WindowR
 		end)
 end
 
--- The console asks for an agent menu; the chosen id, template, shell, or custom
--- command goes back to the host as herd_start, which starts it with hc and attaches.
 local function pick_agent(cx: WindowCx, block: number, request: common.WindowRequest)
 	local items: { PickItem } = {}
 	local templates = request.templates
@@ -378,8 +405,10 @@ local function pick_agent(cx: WindowCx, block: number, request: common.WindowReq
 				wcx:prompt({ placeholder = "Command (e.g. python -m http.server)", icon = "code", action = "start" })
 					:next(function(value: string?, _why: string?, current: WindowCx?)
 						if value and current then
-							local argv = split_argv(value)
-							if #argv > 0 then
+							local argv, err = split_argv(value)
+							if argv == nil then
+								current:toast("error", "Invalid command", err)
+							elseif #argv > 0 then
 								current.session:event(block, { ev = "action", id = "main", act = "herd_start=" .. tern.json.encode({ command = argv, cwd = target_cwd }) })
 								return
 							end
@@ -679,6 +708,15 @@ local function ask_prune_finished(cx: WindowCx, block: number, request: common.W
 	end)
 end
 
+local function format_label_pair(k: string, v: string): string
+	if string.find(v, '[%s"\'\\]') then
+		local escaped = string.gsub(v, "\\", "\\\\")
+		escaped = string.gsub(escaped, '"', '\\"')
+		return k .. '="' .. escaped .. '"'
+	end
+	return k .. "=" .. v
+end
+
 local function ask_label(cx: WindowCx, block: number, request: common.WindowRequest)
 	local preset: { string } = {}
 	if type(request.labels) == "table" then
@@ -688,7 +726,7 @@ local function ask_label(cx: WindowCx, block: number, request: common.WindowRequ
 		end
 		table.sort(keys)
 		for _, k in keys do
-			table.insert(preset, k .. "=" .. request.labels[k])
+			table.insert(preset, format_label_pair(k, request.labels[k]))
 		end
 	end
 	cx:prompt({
@@ -698,11 +736,10 @@ local function ask_label(cx: WindowCx, block: number, request: common.WindowRequ
 		action = "apply",
 	}):next(function(value: string?, _why: string?, wcx: WindowCx?)
 		if value and wcx then
-			local pairs_list: { string } = {}
-			for pair in string.gmatch(value, "%S+") do
-				table.insert(pairs_list, pair)
-			end
-			if #pairs_list > 0 then
+			local pairs_list, err = split_argv(value)
+			if pairs_list == nil then
+				wcx:toast("error", "Invalid labels", err)
+			elseif #pairs_list > 0 then
 				wcx.session:event(block, { ev = "action", id = "main", act = "herd_label=" .. tern.json.encode({
 					address = request.address, pairs = pairs_list, generation = request.generation,
 				}) })
@@ -1147,7 +1184,7 @@ if tern.carly then
 	tern.carly.export("summary", {
 		sig = "() -> Summary?",
 		doc = "Return the active Herd console's live terminal status counts and attention list.",
-	}, function(_cx: WindowCx, _call: ExportCall): Summary?
+	}, function(...: any): Summary?
 		local s = summary
 		if s == nil then return nil end
 		local att: { AttentionEntry }? = nil
@@ -1171,7 +1208,10 @@ if tern.carly then
 	tern.carly.export("open", {
 		sig = "() -> number?",
 		doc = "Open or focus the Herd console pane in the current Tern session.",
-	}, function(cx: WindowCx, _call: ExportCall): number?
+	}, function(...: any): number?
+		local n = select("#", ...)
+		local cx = if n >= 2 then (select(n - 1, ...) :: WindowCx) else nil
+		if cx == nil then return nil end
 		return open_herd(cx)
 	end)
 end

@@ -332,8 +332,13 @@ function M.scan(cwd: string, input: { Spec }, done: ({ Match }, string?) -> ()):
 	local sep = if win then "\\" else "/"
 	if win then
 		cwd = string.gsub(cwd, "/", "\\")
-		cwd = string.gsub(cwd, "\\+$", "")
-		if string.match(cwd, "^%a:$") then cwd ..= "\\" end
+		if string.match(cwd, "^%a:\\+$") then
+			cwd = string.sub(cwd, 1, 2) .. "\\"
+		elseif string.match(cwd, "^\\\\[^\\]+\\[^\\]+\\+$") then
+			cwd = string.gsub(cwd, "\\+$", "") .. "\\"
+		elseif not string.match(cwd, "^\\\\[^\\]+\\[^\\]+$") then
+			cwd = string.gsub(cwd, "\\+$", "")
+		end
 	else
 		-- Keep the supplied cwd's internal components: resolving '..' lexically
 		-- would change its meaning when an earlier component is a symlink.

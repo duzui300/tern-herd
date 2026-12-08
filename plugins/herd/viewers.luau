@@ -52,6 +52,7 @@ type Inspection = {
 local KV_KEY = "viewer_registry"
 local CAP = 64
 local MAX_ID = 9007199254740991
+local AMBIGUOUS_OWNER = -1
 
 local function valid_id(value: any): boolean
 	return type(value) == "number" and value >= 0 and value <= MAX_ID and value % 1 == 0
@@ -132,19 +133,18 @@ local function window_key(cx: WindowCx): (string?, string?)
 	return key, nil
 end
 
--- -1 marks ambiguous ownership, including duplicate membership rows.
 local function inspect(cx: WindowCx): Inspection
 	local view: Inspection = { panes = {}, hosts = {}, tabs = {}, sessions = {} }
 	for _, pane in cx.session:panes() do view.panes[pane.pane] = pane end
 	for _, host in cx.hosts:list() do
 		for _, pane in host.panes do
-			view.hosts[pane] = if view.hosts[pane] == nil then host.id else -1
+			view.hosts[pane] = if view.hosts[pane] == nil then host.id else AMBIGUOUS_OWNER
 		end
 	end
 	for _, session in cx.session:sessions() do
 		view.sessions[session.id] = true
 		for _, tab in session.tabs do
-			view.tabs[tab] = if view.tabs[tab] == nil then session.id else -1
+			view.tabs[tab] = if view.tabs[tab] == nil then session.id else AMBIGUOUS_OWNER
 		end
 	end
 	return view
@@ -154,11 +154,11 @@ local function ownership(view: Inspection, pane_id: number): (number?, number?, 
 	local pane = view.panes[pane_id]
 	if not pane then return nil, nil, "Viewer source pane is absent from this window" end
 	local host = view.hosts[pane_id]
-	if host == nil or host < 0 then
+	if host == nil or host == AMBIGUOUS_OWNER then
 		return nil, nil, "Viewer source host is unknown or ambiguous"
 	end
 	local session = if pane.tab then view.tabs[pane.tab] else nil
-	if session == nil or session < 0 then
+	if session == nil or session == AMBIGUOUS_OWNER then
 		return nil, nil, "Viewer source session is unknown or ambiguous"
 	end
 	return host, session, nil
@@ -179,8 +179,8 @@ local function prune_entries(entries: { Entry }, key: string, view: Inspection):
 			-- Unknown membership alone is not proof a pane was repurposed.
 			-- Keep that row, but find() cannot reuse it until ownership is known.
 			if not pane or not live_viewer(pane) or not view.sessions[entry.session]
-				or (host ~= nil and host >= 0 and host ~= entry.host)
-				or (session ~= nil and session >= 0 and session ~= entry.session) then
+				or (host ~= nil and host ~= AMBIGUOUS_OWNER and host ~= entry.host)
+				or (session ~= nil and session ~= AMBIGUOUS_OWNER and session ~= entry.session) then
 				table.remove(entries, index)
 				removed += 1
 			end
