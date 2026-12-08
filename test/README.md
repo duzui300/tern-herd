@@ -240,8 +240,8 @@ that never answers looks like: the card turns red with
 `hc get timed out after 10 s.` and the `.exit`/`.stderr` pair is never reached.
 A delay under 10 s (or no `.delay`) shows the hc error JSON itself instead.
 
-`hc send`, `hc interrupt`, `hc keys`, `hc kill` and `hc rm` only append to the
-run's `actions.log` (kept as `<name>.hc.log`) and print `{"ok":true}`.
+`hc send`, `hc interrupt`, `hc keys`, `hc kill`, `hc rm`, `hc label`, `hc keep`, `hc spawn`, and `hc run` only append to the
+run's `actions.log` (kept as `<name>.hc.log`) and print `{"ok":true}`. `hc templates` returns `templates.json` when present, else `{"templates":[]}`.
 `hc attach [--observe] [--history N] ADDR` also appends, then prints
 `FAKE hc attach <addr> (fixture <name>)` and `read/<addr>.txt` if the fixture
 has one, and `exec cat`s so the split stays open — a pane the block split, never

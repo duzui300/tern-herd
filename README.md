@@ -1,26 +1,28 @@
-# Herd console for Tern
+# Herd console for Tern (personal adaptation)
 
 Watch and steer [herdr-core](https://herdr.dev) terminals and coding agents from a [Tern](https://stencil.so) block.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Typecheck](https://github.com/DarkoKuzmanovic/tern-herd/actions/workflows/typecheck.yml/badge.svg)](https://github.com/DarkoKuzmanovic/tern-herd/actions/workflows/typecheck.yml)
+[![Typecheck](https://github.com/duzui300/tern-herd/actions/workflows/typecheck.yml/badge.svg)](https://github.com/duzui300/tern-herd/actions/workflows/typecheck.yml)
 
-**Unofficial — not affiliated with Stencil (Tern) or herdr.dev.** Tern and herdr-core are separate projects; this plugin connects them.
+**Personal adaptation of [DarkoKuzmanovic/tern-herd](https://github.com/DarkoKuzmanovic/tern-herd).** Unofficial and not affiliated with Stencil (Tern) or herdr.dev. This fork adds first-class Windows support, Tern 0.9.45 native integrations (status widget, block status, Files pane launcher, Watch tiling, Carly context and exports), inline search, tree folding, sorting, right-click row menus, live-tail logs, and full `hc 0.1.18` terminal lifecycle controls.
 
 ## What it adds
 
-- A parent–child tree of terminals, with agent, status, turn counter and worktree.
-- **All**, **Needs you**, **Working** and **Done** filters, subtree focus and finished terminals.
-- A run picker with remembered labels: switch scopes without reopening the console.
-- Next/previous needs-you navigation from any tab, with console focus and no automatic attach.
-- An Activity inbox with shared unread badges, observed transition history and scope-aware Mark read/Clear.
-- A selected-terminal card with model, status age, parent, worktree and exit details; logs on demand.
-- Reused read-only Watch viewers, explicit float/dock/park controls, separate writable Attach, and confirmed send/interrupt actions.
-- Configurable local Report/Review/Brief links, opened as native documents; Review chooses the newest file by modification time.
-- Transition toasts, a mute switch and status-line counts of working, blocked, errored and unread activity.
-- Responsive narrow layouts, remote-machine warnings and the last good list when `hc` stops answering.
+- A parent-child tree of terminals with agent icon, status, turn counter, worktree, collapsible branches (`Space`/`Left`/`Right`), and sort cycling (`Tree`, `Urgency`, `Turns`, `Name`).
+- **All**, **Needs you**, **Working**, and **Done** filter tabs with live counts, inline search (`/`), subtree focus (`f`), and finished terminal visibility (`h`).
+- A run scope picker with remembered labels so you can switch scopes without reopening the console.
+- Next and previous needs-you navigation from any tab, with console focus and no automatic attach.
+- An Activity inbox with shared unread badges, observed transition history, and scope-aware Mark read/Clear controls.
+- A selected-terminal card with model, status age, parent, worktree, labels, exit details, clipboard copy (`c`/`C`), and right-click row context menus.
+- On-demand and live-tail logs (`l`/`t`) with `40`/`120`/`300` line depth cycling and one-click Copy.
+- Full `hc 0.1.18` control plane: start agents from resolved CLIs, `hc templates`, Shell, or custom commands (`n` or `N` in the selected worktree), send prompts (`s`), send quick-unblock keys (`e`), edit labels (`L`), interrupt (`x`), kill (`K`), remove finished terminals (`R`), and prune finished rows in scope.
+- Reused read-only Watch viewers (full-width tinted tabs for agents, right splits for plain terminals), instant `float_moved` sync, explicit float/dock/park controls, **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`), and separate writable Attach panes.
+- Configurable local Report, Review, and Brief links opened as native Tern documents; Review selects the newest file by modification time on Linux and Windows.
+- Native Tern 0.9.45 integrations: dedicated **Herd** status-bar widget (`text`, `ring`, `bar`, `graph`) with an interactive hover card (`Watch` and `Stop` buttons), aggregate tab status via `BlockCx:status`, a **Start Herd agent in this folder** button in the Files pane, Carly context/exports (`summary`, `open`), and **Ask Carly** for blocked or errored terminals.
+- Transition toasts, a mute switch, legacy plugin status segment support, responsive narrow layouts, remote-machine warnings, and stale-list retention when `hc` stops answering.
 
-See [the plugin guide](plugins/herd/README.md) for the details and limits, and [CHANGELOG.md](CHANGELOG.md) for releases.
+See [the plugin guide](plugins/herd/README.md) for full behavior and limits, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Screenshots
 
@@ -45,27 +47,27 @@ These show made-up data from the isolated test harness, never a real work sessio
 
 ## Requirements
 
-- **Tern 0.9.12 or later (tested on 0.9.12)**. Tern is closed beta and requires a Stencil account.
+- **Tern 0.9.45 or later** (tested on 0.9.45 on Windows; Tern 0.9.12 core APIs remain compatible where optional features like `tern.chrome.widget`, `tern.files.button`, and `tern.carly` are guarded). Tern is closed beta and requires a Stencil account.
 - **herdr-core `hc` 0.1.18 or later**, available from [herdr.dev](https://herdr.dev). The Herdr desktop app is not required.
-- Linux and Windows are tested. **macOS is untested**; use ⌘⌥⇧H to open and ⌘⌥⇧J / ⌘⌥⇧Y for next / previous needs-you.
-- For development and screenshots: Bash, Git, `jq`, standard GNU command-line tools and a working Tern graphics environment. `shellcheck` is optional.
+- Windows and Linux are supported. **macOS is untested**; use ⌘⌥⇧H to open and ⌘⌥⇧J / ⌘⌥⇧Y for next and previous needs-you.
+- For static type-checking: Bash (Git Bash on Windows works out of the box), `curl`, and `unzip` (or PowerShell `Expand-Archive` on Windows). For Linux headless screenshots: Bash, Git, `jq`, GNU command-line tools, and a working Tern graphics environment. `shellcheck` is optional.
 
 ## Install
 
 Install directly from GitHub:
 
 ```sh
-tern plugin install github.com/DarkoKuzmanovic/tern-herd/plugins/herd
+tern plugin install github.com/duzui300/tern-herd/plugins/herd
 ```
 
-Verified on 2026-11-05 with Tern 0.9.12 in an isolated configuration: Herd 0.3.0 installed with no problems. To work from a checkout instead, clone this repository and enter its root, then:
+To work from a checkout instead, clone this repository and enter its root, then:
 
 ```sh
 tern plugin link plugins/herd
 tern plugin list --json
 ```
 
-Expect Herd `0.3.0`, `status: "ready"` and `problems: []`. Linking uses the files in place; each save hot-reloads the live plugin. After updating the checkout:
+Expect Herd `0.5.0`, `status: "ready"`, and `problems: []`. Linking uses the files in place; each save hot-reloads the live plugin. After updating the checkout:
 
 ```sh
 tern plugin reload herd
@@ -109,22 +111,32 @@ change observed between polls, or `age unknown` when neither source is available
 | Key | Action |
 |---|---|
 | ↑ / ↓, k / j; Home / End, g / G; PgUp / PgDn | Select a terminal |
-| ] / [ | Select next / previous blocked or errored terminal in this scope |
-| 1–4, Tab / Shift+Tab | All / Needs you / Working / Done |
+| Space, ← / → | Collapse or expand a parent branch in tree mode; ← on a leaf jumps to parent |
+| P | Jump to the selected terminal's parent |
+| ] / [ | Select next or previous blocked or errored terminal in this scope |
+| 1–4, Tab / Shift+Tab | Filter: All, Needs you, Working, Done |
+| / | Inline live search across name, address, agent, status, worktree, machine, and parent |
+| S | Cycle sort order: Tree, Urgency, Turns, Name |
 | u | Choose All terminals or a remembered/typed run label |
-| Enter / o, double-click | Focus/open the selected terminal's read-only Watch viewer |
+| n / N | Start an agent, template, shell, or custom command (`N` starts in the selected local worktree) |
+| Enter / o, double-click | Focus or open the selected terminal's read-only Watch viewer |
 | a | Open a new writable Attach split, never reused for Watch |
-| p / d / z | Float (open if absent) / dock / park the read-only Watch viewer; parked viewers require Watch to unpark, and inapplicable keys give a notice |
-| l | Read the last 40 lines into a logs card |
-| s | Send text after a prompt and confirmation; never forces past a prompt |
-| x | Confirm an interrupt, only for working or blocked terminals |
+| p / d / z | Float (open if absent), dock, or park the read-only Watch viewer |
+| l / t | Read logs into the logs card (`t` toggles 1.5 s live tail; card also cycles 40/120/300 lines and copies) |
+| s / e | Send prompt (`s`, confirmed, never `--force`) or send quick-unblock keys (`e`) |
+| L | Edit labels (`k=v`, `k=` removes) on the selected live terminal |
+| x / K | Confirm an interrupt (`x`, working/blocked only) or confirm kill (`K`, live terminals) |
+| R | Remove the selected finished terminal, or confirm pruning all finished terminals in scope |
+| c / C | Copy the selected terminal's address (`c`) or worktree path (`C`) |
 | w | Open the local worktree in a git block |
 | f | Focus the selected subtree; press again to clear |
 | h | Show or hide finished terminals |
 | v | Toggle the Activity inbox; opening does not mark read |
 | m | Mute or unmute transition toasts |
-| r | Refresh now |
-| Esc | Close Activity, then logs, then clear subtree focus |
+| r | Refresh now (also force-refreshes selected details and local artifacts) |
+| Esc | Exit search typing, cancel armed clear, close Activity, close logs, clear search, or clear subtree focus |
+
+Palette commands include **Open herd console** (`plugin.herd.open`), **Start herd agent…** (`plugin.herd.start_agent`), **Choose Herd run scope** (`plugin.herd.scope`), **Next / Previous Herd terminal that needs you** (`plugin.herd.next_needs`, `plugin.herd.previous_needs`), **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`), and **Configure Herd artifacts** (`plugin.herd.artifacts`). Tern's Files pane also shows a **Start Herd agent in this folder** header button.
 
 ## How it works
 
@@ -199,15 +211,17 @@ The harness copies the plugin, pins a fake `hc`, isolates Tern's config/state/da
 
 | Path | What |
 |---|---|
-| `plugins/herd/plugin.toml` | Installable plugin manifest and version |
-| `plugins/herd/host.luau` | Polling, tree, details, rendering and terminal actions |
-| `plugins/herd/window.luau` | Palette, shortcut, splits, dialogs and status segment |
-| `plugins/herd/common.luau` | Shared constants, executable candidates and link helpers |
-| `plugins/herd/activity.luau` | Shared bounded activity metadata, transition baselines and unread state |
-| `plugins/herd/herd.css` | Scoped responsive layout |
-| `plugins/herd/viewers.luau` | Bounded viewer registry with explicit read/write, host/session and pane identity |
-| `plugins/herd/artifacts.luau` | Bounded selected-only GNU find discovery, relative specs and actual-mtime selection |
-| `test/` | Type-check script, isolated screenshot harness, fake `hc` and fictional fixtures |
+| `plugins/herd/plugin.toml` | Installable plugin manifest and version (`0.5.0`) |
+| `plugins/herd/host.luau` | Polling, state machine, status widget, details, rendering, and terminal actions |
+| `plugins/herd/hc.luau` | Typed `hc` CLI adapter, binary resolution, JSON parsers, and argv builders |
+| `plugins/herd/tree.luau` | Pure tree, filter, search, sort, collapse, counts, and responsive column layout engine |
+| `plugins/herd/window.luau` | Palette commands, shortcuts, splits, Watch tiling, Files button, Carly integration, dialogs, and status segment |
+| `plugins/herd/common.luau` | Shared constants, executable candidates, normalized agent icons, and path/quoting helpers |
+| `plugins/herd/activity.luau` | Shared bounded activity metadata, transition baselines, and unread state |
+| `plugins/herd/herd.css` | Scoped responsive layout and light/dark theme styling |
+| `plugins/herd/viewers.luau` | Bounded viewer registry with explicit read/write, host/session, and pane identity |
+| `plugins/herd/artifacts.luau` | Bounded selected-only local artifact discovery (GNU find on Linux, `tern.fs` + PowerShell on Windows) |
+| `test/` | Cross-platform type-check script, isolated screenshot harness, fake `hc`, and fictional fixtures |
 | `docs/screenshots/` | Reviewed, metadata-stripped README screenshots |
 
 [AGENTS.md](AGENTS.md) covers development, privacy, checks and releases.

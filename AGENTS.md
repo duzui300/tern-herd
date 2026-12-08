@@ -12,16 +12,18 @@ stop an agent.
 | Path | What |
 |---|---|
 | `plugins/herd/plugin.toml` | Manifest: plugin `herd`, block `herd.herd`, release version |
-| `plugins/herd/host.luau` | Polling, tree, details, activity inbox, rendering, guarded send/interrupt |
-| `plugins/herd/window.luau` | Palette commands, key bindings, mailbox actions, splits, dialogs, status segment |
-| `plugins/herd/common.luau` | Shared constants, the single `M.HC` candidate list, quoting and links |
+| `plugins/herd/host.luau` | Polling, state machine, widget, details, activity inbox, rendering, guarded actions |
+| `plugins/herd/hc.luau` | Typed `hc` CLI adapter: binary resolution, JSON parsers, and argv builders |
+| `plugins/herd/tree.luau` | Pure tree, filter, search, sort, collapse, counts, and column layout engine |
+| `plugins/herd/window.luau` | Palette commands, key bindings, mailbox actions, splits, dialogs, Files button, Carly, status segment |
+| `plugins/herd/common.luau` | Shared constants, the single `M.HC` candidate list, agent icon normalization, quoting and paths |
 | `plugins/herd/activity.luau` | Shared capped metadata ledger, transition deduplication and read state |
 | `plugins/herd/viewers.luau` | Bounded pane-id registry for read-only/writable viewers and verified host/session ownership |
-| `plugins/herd/artifacts.luau` | Validated relative artifact specs and bounded actual-mtime GNU find discovery |
+| `plugins/herd/artifacts.luau` | Validated relative artifact specs and bounded actual-mtime discovery (GNU find / Windows PowerShell) |
 | `plugins/herd/herd.css` | Scoped responsive layout |
 | `plugins/herd/README.md` | Full behavior and limits |
 | `test/shoot.sh`, `test/bin/hc` | Isolated headless screenshot runner and fake command |
-| `test/typecheck.sh` | Pinned `luau-lsp analyze` over every `plugins/herd/*.luau` module |
+| `test/typecheck.sh` | Cross-platform pinned `luau-lsp analyze` (Linux/macOS/Windows) over every `plugins/herd/*.luau` module |
 | `.github/workflows/typecheck.yml` | The only CI job: runs `test/typecheck.sh` |
 | `test/fixtures/` | Fictional `hc` replies, output and assertions |
 | `docs/screenshots/` | Reviewed, metadata-stripped screenshots used by the root README |
@@ -80,13 +82,14 @@ A UI change also needs wide and narrow screenshots from sanitized fixtures, for 
 scrolling and privacy. See [test/README.md](test/README.md) for interaction scenarios. Keep published
 images under 300 KB, strip metadata and include only images the README uses.
 
-`test/typecheck.sh` is the static gate: it downloads luau-lsp 1.70.1 and Tern's pinned
-`tern.d.luau`, verifies both SHA-256 digests and runs `luau-lsp analyze` over every
-`plugins/herd/*.luau` module — host, window, common and any helper a feature adds — so it exits
-nonzero on any type error. It needs no Tern account or display, and `--defs
-PATH` checks against a local `tern plugin types DIR` copy instead. Keep the pins in the script and
-the docs in step when either is bumped. It reports drift in a module reaching
-Tern's API with the wrong type; lint warnings alone do not fail it.
+`test/typecheck.sh` is the static gate: it downloads luau-lsp 1.70.1 for the current platform
+(Linux `x86_64`/`arm64`, macOS, or Windows `x64` under Git Bash) and Tern's pinned
+`tern.d.luau` (Tern 0.9.45 `tern-sdk`), verifies both SHA-256 digests and runs `luau-lsp analyze`
+over every `plugins/herd/*.luau` module — host, hc, tree, window, common, activity, viewers,
+artifacts, and any helper a feature adds — so it exits nonzero on any type error. It needs no Tern
+account or display, and `--defs PATH` checks against a local `tern plugin types DIR` copy instead.
+Keep the pins in the script and the docs in step when either is bumped. It reports drift in a
+module reaching Tern's API with the wrong type; lint warnings alone do not fail it.
 
 Only this static check runs in CI (`.github/workflows/typecheck.yml`). Tern is closed beta and
 account-gated with no headless renderer in CI, so the screenshot harness stays local: record the

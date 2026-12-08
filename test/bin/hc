@@ -14,7 +14,7 @@
 # get/<addr>.exit + .stderr (answer, then fail with that code and stderr).
 #
 # Supported: --json (full list with labels), ls [--all] [--json] [--label K=V]…, get ADDR [--json],
-# read ADDR [--lines N], send/interrupt/keys/kill/rm (logged, never real), and
+# read ADDR [--lines N], templates [--json], send/interrupt/keys/kill/rm/label/keep/spawn/run (logged, never real), and
 # attach [--observe] [--history N] ADDR (banner + fixture transcript, then stays
 # open — a pane the plugin split, never a client of a real herdr-core terminal).
 set -u
@@ -214,7 +214,15 @@ read)
   [ -f "$f" ] || not_found "$addr"
   tail -n "$lines" "$f"
   ;;
-send | interrupt | keys | kill | rm | spawn | run)
+templates)
+  f="$fixture/templates.json"
+  if [ -f "$f" ]; then
+    cat "$f"
+  else
+    echo '{"templates":[]}'
+  fi
+  ;;
+send | interrupt | keys | kill | rm | label | keep | spawn | run)
   printf '%s\n' "$cmd $*" >>"$state/actions.log"
   echo '{"ok":true}'
   ;;

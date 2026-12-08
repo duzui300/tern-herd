@@ -9,15 +9,26 @@ in the same commit; see [AGENTS.md](AGENTS.md#releases).
 
 ### Added
 
-- Windows support: `USERPROFILE` home resolution, `%LOCALAPPDATA%\Programs\herdr-core\hc.exe` discovery, case-insensitive `~` folding, backslash path splitting, Windows argument quoting, and local artifact discovery via `tern.fs` and PowerShell `LastWriteTimeUtc`.
-- Agent icons for Antigravity (`antigravity`, `agy`), OpenCode (`opencode`) and Windows shells (`powershell`, `pwsh`, `cmd`).
-- Filter tab counts on **All**, **Working** and **Done** alongside **Needs you**, and a 2×2 compact stats grid on ultra-narrow (< 48 columns) splits.
+- Live inline search (`/`) filtering terminals by name, address, agent, status, worktree, machine, and parent while retaining ancestor rows in tree mode.
+- Collapsible tree branches (`Space`, `Left`, `Right`) with collapsed descendant counts (`+N`), sort mode cycling (`S`: Tree, Urgency, Turns, Name), clipboard copy (`c` address, `C` worktree, and Copy logs), jump to parent (`P`), and per-row right-click context menus.
+- Extended `hc` control plane: quick-unblock **Send keys…** (`e`), confirmed **Kill…** (`K`), finished terminal **Remove** and confirmed **Prune finished…** (`R`), terminal **Label…** editing (`L`), **Start agent…** discovery of `hc templates` plus Shell and Custom command, **Start agent here…** in the selected local worktree (`N`), and **Live-tail logs** (`t`, 1.5 s refresh) with `40`/`120`/`300` line depth cycling.
+- Native Tern 0.9.45 integrations: dedicated **Herd** status-bar widget (`text`, `ring`, `bar`, `graph`) with an interactive hover card (`Watch` and `Stop` buttons), aggregate tab status reporting (`BlockCx:status`), instant Watch float/dock sync on `float_moved`, blue-tinted Watch tabs, **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`), a **Start Herd agent in this folder** Files pane button, and Carly integration (`tern.carly.context`, `summary` and `open` exports, and **Ask Carly** for blocked/errored terminals).
+- Cross-platform static Luau type-checking in `test/typecheck.sh` supporting Linux (`x86_64`, `arm64`), macOS, and Windows (`x64`) pinned to Tern 0.9.45 declarations.
+- Windows support: `USERPROFILE` home resolution, `%LOCALAPPDATA%\Programs\herdr-core\hc.exe` discovery, UNC path recognition, case-insensitive `~` folding, backslash path splitting, Windows argument quoting, normalized `.exe` agent icons, and local artifact discovery via `tern.fs` and PowerShell `LastWriteTimeUtc`.
+- Agent icons for Antigravity (`antigravity`, `agy`), OpenCode (`opencode`), Gemini CLI (`gemini`), and Windows shells (`powershell`, `pwsh`, `cmd`).
+- Filter tab counts on **All**, **Working**, and **Done** alongside **Needs you**, and a 2×2 compact stats grid on ultra-narrow (< 48 columns) splits.
 
 ### Changed
 
 - **Previous Herd terminal that needs you** now binds **Ctrl+Alt+Shift+Y** (⌘⌥⇧Y on macOS) instead of **Ctrl+Alt+Shift+U** to avoid colliding with Tern's default keymap preset.
-- **Float Watch** (`p`) and **Dock Watch** (`d`) keep keyboard focus on the Herd console, and dismissing **Send**, **Interrupt** or **Run scope** dialogs restores focus to the console.
-- Refined table card styling, selected-row contrast and 3px leading accent stripe in light and dark themes, leading cell indentation, and responsive Logs card header wrapping on narrow panes.
+- **Float Watch** (`p`) and **Dock Watch** (`d`) keep keyboard focus on the Herd console, and dismissing **Send**, **Send keys**, **Interrupt**, **Kill**, **Prune finished**, **Label**, **Start agent**, or **Run scope** dialogs restores focus to the console.
+- Refined table card styling, search bar and live-tail highlights, selected-row contrast and 3px leading accent stripe in light and dark themes, leading cell indentation, and responsive Logs card header wrapping on narrow panes.
+
+### Fixed
+
+- Deferred `hc_path` caching until an `hc` invocation succeeds or returns a valid `hc` JSON error, allowing automatic fallback across candidate paths while keeping harness pins first.
+- Queued follow-up `hc get` detail fetches and `hc ls` refreshes when cursor movement, scope switches, `start_agent`, or manual refresh (`r`) overlap an in-flight request; manual `r` now force-refreshes details and artifacts.
+- Fixed Activity inbox `Esc` to cancel an armed clear confirmation before closing the inbox, allowed `n` (`Start agent…`) while the inbox is open, ensured `spawn_error` paths re-render, fixed UTF-8 middle truncation for worktree leaves, cancelled request expiry timers on retire/scope switch, and eliminated redundant idle-poll re-renders.
 
 ## [0.3.0] - 2026-11-05
 

@@ -4,8 +4,7 @@ A Tern plugin that shows herdr-core's terminals (`hc ls --json --all`) in a bloc
 a herd run (a lead agent and its builders in git worktrees) can be watched and
 steered from Tern without typing `hc` commands.
 
-Requires **Tern 0.9.12 or later** and herdr-core **0.1.18 or later**. Linux and Windows are
-tested; macOS is untested.
+Requires **Tern 0.9.45 or later** (Tern 0.9.12 core APIs remain supported where newer hooks are guarded) and herdr-core **0.1.18 or later**. Windows and Linux are supported; macOS is untested.
 
 ```
 Herd   herdr-core          [Start agent… n] [Scope… u] [Activity v] 5 [Show finished h] [Mute toasts m] [Refresh r]
@@ -106,9 +105,7 @@ Views):
   **Interrupt…** alone at the end of its own row. Other inapplicable buttons
   are disabled with a reason. Hidden viewer controls do not disable their keys:
   an inapplicable key action reports a notice in the dock.
-- **Logs card**: `l` reads the last 40 lines once (`hc read <t> --lines 40`)
-  into a card under the view, in a box half the pane tall that opens at the
-  newest line and scrolls up. `l` again reads again; nothing polls it.
+- **Logs card**: `l` reads the last 40 lines (`hc read <t> --lines N`) into a card under the view, in a box half the pane tall that opens at the newest line and scrolls up. Press `t` (or click **Live**) to toggle 1.5 s live-tail polling without clearing current output while refreshing; live tail stops automatically when the logs card closes, scope switches, or the pane retires. Click the depth button to cycle `40`, `120`, and `300` lines (persisted across reloads), or click **Copy** to copy the displayed logs to the clipboard. `l` again reads immediately.
 - **Activity inbox**: `v` replaces the terminal view with the newest observed
   transitions for the current run scope. Its rows contain timestamps,
   terminal names/addresses, statuses and exit codes, never terminal output.
@@ -190,43 +187,51 @@ Herd block in the current session, or opens one beside the focused pane.
 The focused console wins; otherwise it reuses the most recently focused/used,
 then the lowest pane id. The reused console keeps its saved run scope.
 
-While a Herd block is open, the status line shows `herd N working`
-(`· M blocked`, `· K error`, `· U unread`): error tone with errors, else
-warning with blocked terminals, else info while something works. Unread
-activity keeps it visible even when no terminal is active; clicking it
-focuses the block.
+While a Herd block is open, the plugin publishes live status in three native places:
+
+- **Status-bar widget (`Herd`)**: registered via `tern.chrome.widget("herd", ...)` from the host half, supporting **text**, **ring**, **bar**, and **graph** styles with a 60-sample rolling activity history and an interactive hover card listing up to 12 blocked, errored, or working terminals with inline **Watch** and **Stop** buttons.
+- **Tab and Agents indicator**: the block calls `cx:status` with its aggregate state (`error`, `blocked`, `working`, `done`, or `idle`) whenever counts change.
+- **Legacy plugin status segment**: `herd N working` (`· M blocked`, `· K error`, `· U unread`) remains available in the **Plugin segments** widget; clicking it focuses the block.
 
 ## Keys
 
 | Key | Does |
 | --- | --- |
 | ↑ ↓ / k j, Home End / g G, PgUp PgDn | move the selection |
-| ] / [ | select next / previous blocked or errored terminal in the current run scope |
+| Space, ← → | toggle collapse on a parent branch in Tree sort (`←` on a leaf jumps to parent; `→` on an expanded parent moves to its first child) |
+| P | jump to the selected terminal's parent |
+| ] / [ | select next or previous blocked or errored terminal in the current run scope |
 | 1 2 3 4, Tab ⇧Tab | filter: All, Needs you, Working, Done |
+| / | inline live search across name, address, agent, status, worktree, machine, and parent (`Enter` keeps the filter active, `Esc` clears it) |
+| S | cycle sort order: Tree, Urgency, Turns, Name (saved across reloads) |
 | u | choose All terminals or a remembered/typed run label without reopening |
-| Enter / o (or double-click a row) | focus the existing read-only Watch viewer, or open `hc attach --observe --history 200 <t>`; agent terminals get a tab of their own (`Watch <address>`) so a full-screen TUI keeps its width, plain terminals split to the right; unpark it if hidden. Nothing you type reaches the agent and the terminal isn't resized |
+| Enter / o (or double-click a row) | focus the existing read-only Watch viewer, or open `hc attach --observe --history 200 <t>`; agent terminals get a blue-tinted tab (`Watch <address>`) so a full-screen TUI keeps its width, plain terminals split to the right; unpark it if hidden |
 | a | attach: always open a new writable `hc attach <t>` split, to type into it |
-| n | start an agent: pick from the CLI catalog, then `hc run --bg` and an automatic writable attach split |
-| p | float the selected terminal's read-only Watch viewer as a peek/PiP; open one if absent; already floating or parked gives a dock notice |
-| d | dock the selected terminal's floating Watch viewer; absent, already tiled or parked gives a dock notice |
-| z | park the selected terminal's existing Watch viewer without stopping its program; absent or already parked gives a dock notice |
-| l | logs: `hc read <t> --lines 40` once into a card; `l` again re-reads |
+| n / N | start an agent, `hc` template, Shell, or custom command (`N` starts inside the selected local terminal's worktree) |
+| p | float the selected terminal's read-only Watch viewer as a peek/PiP; open one if absent; keeps focus on the Herd console |
+| d | dock the selected terminal's floating Watch viewer; keeps focus on the Herd console |
+| z | park the selected terminal's existing Watch viewer without stopping its program |
+| l / t | logs: `hc read <t> --lines N` into the logs card; `t` toggles 1.5 s live tail |
 | s | send: asks for a prompt, asks again to confirm, then runs `hc send <t> <text>` (never `--force`) |
-| x | interrupt: asks to confirm, then runs `hc interrupt <t>`. Refused for done, idle and finished terminals, and checked again after you confirm |
+| e | send keys: pick a quick-unblock preset (`Enter`, `y + Enter`, `n + Enter`, `Esc`, `Tab`, `Ctrl+C`) or type custom keys for `hc keys <t> <keys...>` |
+| L | edit labels (`k=v`, `k=` removes) on a live terminal via `hc label` |
+| x | interrupt: asks to confirm, then runs `hc interrupt <t>`. Refused for done, idle, and finished terminals, and checked again after you confirm |
+| K | kill: asks to confirm, then runs `hc kill <t>` for a live terminal |
+| R | remove the selected finished terminal (`hc rm <t>`), or confirm pruning all finished terminals in the current scope when a live row is selected |
+| c / C | copy the selected terminal's address (`c`) or worktree path (`C`) to the clipboard |
 | w | worktree: opens a git block on the terminal's working directory (`cx.git:open`, beside). Local terminals only |
 | f | focus subtree: show only the selected terminal and its descendants; `f` again clears it |
 | h | show or hide finished terminal rows; observation always includes them |
 | v | toggle Activity; opening it does not mark read |
 | m | mute or unmute toasts |
-| r | refresh now |
-| Esc | close Activity, then the logs card, then clear the focus |
+| r | refresh now, including force-refreshing selected details and local artifacts |
+| Esc | exit search typing, disarm Activity clear, close Activity, close logs, clear active search, or clear subtree focus |
 
-Only `s` and `x` change terminals, and both ask first. `ctrl+\` detaches from an
-attach split (hc's key); closing the split also only detaches, the terminal
-keeps running.
+Every table row also exposes a right-click context menu (`TableRow.menu`) for its applicable actions, including **Watch**, **Attach**, **Logs**, **Send…**, **Send keys…**, **Label…**, **Copy address**, **Copy worktree**, **Worktree**, **Start agent here…**, **Toggle collapse**, **Focus subtree**, **Ask Carly** (for blocked or errored terminals), **Interrupt…**, **Kill…**, and **Remove**.
 
-The filter, focus, finished and mute settings and the selected terminal are
-saved, so a reload or restart keeps them.
+Mutating terminal actions (`s`, `e`, `L`, `x`, `K`, and bulk prune) are explicit and rechecked against the latest terminal list and scope generation; `send`, `interrupt`, `kill`, and `prune` require confirmation and never pass `--force`. `ctrl+\` detaches from an attach split; closing the split also only detaches, and the terminal keeps running.
+
+The filter, sort order, log depth, focus, finished, mute settings, and selected terminal are saved, so a reload or restart keeps them.
 
 ### Watch viewers
 
@@ -346,21 +351,19 @@ is bounded to 32 consoles and pruned when panes or sessions disappear.
 
 ### Starting an agent
 
-**Start agent…** in the head row (`n`), or **Start herd agent…**
-(`plugin.herd.start_agent`) from any tab, opens the console and asks which
-agent to start. The menu lists the catalog entries whose command resolves on
-the console's `PATH`: omp, Claude Code, Codex (`--no-daemon`), Antigravity,
-Pi, Gemini CLI, opencode and Hermes. When none resolve it shows the whole
-catalog, so a sparse `PATH` cannot hide the menu.
+**Start agent…** in the head row (`n`), **Start agent here…** (`N`, using the selected local terminal's worktree), **Start herd agent…** (`plugin.herd.start_agent`) from any tab, or the **Start Herd agent in this folder** header button in Tern's Files pane opens the console and asks what to launch. The menu combines:
 
-The choice runs `hc run --bg --json --name <agent> --cwd <console directory>
-[--label run=<scope>] <command>` in the host half, selects the new terminal in
-the console, and opens a writable `hc attach <address>` split beside it, like
-**Attach**. The dock reports `Started omp as omp (t12)`. Names stay unique
-among live terminals (`omp`, `omp-2`, …); a chosen run scope adds its `run`
-label so the terminal stays in view. A failed start shows hc's error in the
-dock, and dismissing the picker starts nothing. No prompt is sent: the agent
-starts interactive in its attach pane.
+- **Templates**: discovered from `hc templates --json` (best-effort 3 s lookup).
+- **Agents**: catalog entries whose command resolves on `PATH` (omp, Claude Code, Codex with `--no-daemon`, Antigravity, Pi, Gemini CLI, opencode, and Hermes; when none resolve, the full catalog stays visible).
+- **Shell**: an interactive login shell inside `hc`.
+- **Custom command…**: prompts for a command line and splits it safely into argv without shell interpolation.
+
+The choice runs `hc run --bg --json --name <name> [--cwd <directory>] [--label run=<scope>] [argv...]` in the host half, selects the new terminal, and opens a writable `hc attach <address>` split beside the console. Names stay unique among live terminals (`omp`, `omp-2`, …); an active run scope adds its `run` label so the terminal stays in view. Dismissing the picker starts nothing and restores focus to the console.
+
+### Watch tiling and Carly integration
+
+- **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`): collects all live registered read-only Watch viewers in the current session and arranges them in a grid inside a blue-tinted **Herd Watch** tab via `cx.layout:arrange`. Dragging or docking a floating Watch viewer fires `float_moved` in `window.luau`, updating card controls immediately.
+- **Carly context and exports**: `window.luau` registers `tern.carly.context` (a sub-millisecond cached summary capped at 350 characters naming up to three blocked or errored terminals) and exports `plugins.herd.summary()` and `plugins.herd.open()` via `tern.carly.export`. For blocked or errored rows, the detail card and row menu also offer **Ask Carly** (`cx:ask_carly`) with the terminal's address, agent, status, message, and worktree.
 
 ### Run scopes
 
@@ -462,13 +465,9 @@ observation limits.
 
 ## How it works
 
-- `host.luau` (runs in the Tern daemon) defines the block `herd.herd`, polls
-  `hc ls --json --all` (`--label run=<id>` for a run scope) every 2 s with
-  one `tern.timer` per live block and
-  `tern.process.run` (10 s timeout), and runs `hc get`, `hc read`, `hc send`
-  and `hc interrupt`. It finds `hc` by name, then at `%LOCALAPPDATA%\Programs\herdr-core\hc.exe` on Windows, `$HOME/.local/bin/hc`,
-  `/usr/local/bin/hc` and `/usr/bin/hc` (a daemon started by a launcher may
-  have a short PATH).
+- `hc.luau` (host-only) owns `hc` binary resolution, argv command builders, and JSON parsing. It keeps `common.HC[1]` first so test harness pins always take precedence, defers caching `hc_path` until a command succeeds or returns a structured `hc` JSON error, and falls back across `%LOCALAPPDATA%\Programs\herdr-core\hc.exe` on Windows, `$HOME/.local/bin/hc`, `/usr/local/bin/hc`, and `/usr/bin/hc`.
+- `tree.luau` (pure) owns terminal indexing, status counts, filter tabs, case-insensitive inline search (retaining ancestor rows in tree mode), collapsible branch hiding, sort ordering (`tree`, `urgency`, `turns`, `name`), needs-you target order, and responsive column measurement.
+- `host.luau` (runs in the Tern daemon) defines the block `herd.herd`, registers `tern.chrome.widget("herd", ...)` and `widget_action`, publishes aggregate block status via `cx:status`, polls `hc ls --json --all` (`--label run=<id>` for a run scope) every 2 s with one `tern.timer` per live block (`10 s` timeout), and runs `hc get`, `hc read`, `hc send`, `hc keys`, `hc interrupt`, `hc kill`, `hc rm`, `hc label`, `hc run`, and `hc templates`. Overlapping scope switches, manual refreshes, and cursor changes queue follow-up fetches instead of stalling behind in-flight requests.
 - An `hc ls` answer identical to the last one is not parsed again. Parsing,
   the tree and the view are linear in the number of terminals.
 - Status ages: the host keeps, per address, the last status and when it
