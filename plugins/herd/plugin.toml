@@ -1,8 +1,8 @@
 schema = 1
 id = "herd"
 name = "Herd"
-version = "0.4.0"
-description = "Watch herdr-core (hc) terminals and agents: status, turns, worktrees, filters, toasts, attach, read, send, interrupt."
+version = "0.5.0"
+description = "Watch and steer herdr-core (hc) terminals and agents: live search, tree collapse, sort, templates, labels, live-tail logs, Watch tiling, status widget, and Carly integration."
 icon = "users"
 host = "host.luau"
 window = "window.luau"

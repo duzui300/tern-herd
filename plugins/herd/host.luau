@@ -17,7 +17,13 @@ local GET_TIMEOUT_MS = 10 * 1000
 local READ_TIMEOUT_MS = 30 * 1000
 local ACT_TIMEOUT_MS = 60 * 1000
 local START_TIMEOUT_MS = 30 * 1000
+local TEMPLATES_TIMEOUT_MS = 3 * 1000
 local READ_LINES = 40
+local LOG_DEPTHS = { 40, 120, 300 }
+local LOG_TAIL_MS = 1500
+local SEARCH_MAX_CHARS = 64
+local WIDGET_SERIES_MAX = 60
+local WIDGET_CARD_MAX = 12
 local NOTICE_S = 20
 local DETAIL_DEBOUNCE_MS = 200
 local DETAIL_MAX_AGE_MS = 10 * 1000
@@ -110,6 +116,10 @@ type State = {
 	timer: TimerHandle?,
 	filter: string,
 	subtree: string?,
+	sort: common.SortMode,
+	search: string,
+	searching: boolean,
+	collapsed: { [string]: boolean },
 	finished: boolean,
 	muted: boolean,
 	seen: { [string]: Seen },
@@ -136,10 +146,16 @@ type State = {
 	act_busy: boolean,
 	start_busy: boolean,
 	scope_busy: boolean,
+	prune_busy: boolean,
+	templates_cache: { common.TemplateOption }?,
 	pending_read: string?,
 	pending_next: number?,
+	log_lines: number,
+	log_tail: boolean,
+	log_tail_timer: TimerHandle?,
 	logs: Logs?,
 	notice: Notice?,
+	last_block_status: string?,
 	requests: { common.WindowRequest },
 	request_timers: { [string]: TimerHandle },
 }
@@ -147,7 +163,60 @@ type State = {
 -- A pane id survives a block restart; the state object identifies this run.
 local running: { [number]: State } = {}
 local schedule_artifacts: (State, boolean?) -> ()
+local sync_widget: () -> ()
 local request_serial = 0
+local widget_series: { number } = {}
+local last_widget_fp: string? = nil
+
+local ACTION_COPY: { [string]: { pending: string, done: string } } = {
+	send = { pending = "Sending to ", done = "Sent to " },
+	keys = { pending = "Sending keys to ", done = "Sent keys to " },
+	interrupt = { pending = "Interrupting ", done = "Interrupted " },
+	kill = { pending = "Killing ", done = "Killed " },
+	rm = { pending = "Removing ", done = "Removed " },
+	label = { pending = "Updating labels on ", done = "Updated labels on " },
+}
+
+local ROW_MENU_ACTIONS: { [string]: string } = {
+	["Watch"] = "watch",
+	["Attach"] = "attach",
+	["Logs"] = "logs",
+	["Send…"] = "send",
+	["Send keys…"] = "keys",
+	["Label…"] = "label",
+	["Copy address"] = "copy_address",
+	["Copy worktree"] = "copy_cwd",
+	["Worktree"] = "worktree",
+	["Start agent here…"] = "start_agent_here",
+	["Toggle collapse"] = "toggle_collapse",
+	["Focus subtree"] = "focus",
+	["Ask Carly"] = "ask_carly",
+	["Interrupt…"] = "interrupt",
+	["Kill…"] = "kill",
+	["Remove"] = "rm",
+}
+
+local function valid_sort(v: any): common.SortMode
+	if v == "tree" or v == "urgency" or v == "turns" or v == "name" then
+		return v
+	end
+	return "tree"
+end
+
+local function valid_log_lines(v: any): number
+	if v == 40 or v == 120 or v == 300 then
+		return v
+	end
+	return READ_LINES
+end
+
+local function stop_log_tail(state: State)
+	state.log_tail = false
+	if state.log_tail_timer then
+		state.log_tail_timer:cancel()
+		state.log_tail_timer = nil
+	end
+end
 
 local function str(v: any): string?
 	return if type(v) == "string" and v ~= "" then v else nil
@@ -206,6 +275,7 @@ local function retire(state: State)
 		state.artifact_timer:cancel()
 		state.artifact_timer = nil
 	end
+	stop_log_tail(state)
 	cancel_all_request_timers(state)
 	-- Pending processes may still call back; they check `alive` first.
 	state.loading = false
@@ -214,10 +284,14 @@ local function retire(state: State)
 	state.pending_manual = false
 	state.pending_detail = nil
 	state.pending_detail_force = nil
+	state.prune_busy = false
+	state.searching = false
+	state.collapsed = {}
 	state.terms = nil
 	state.rows = {}
 	state.details = {}
 	state.logs = nil
+	sync_widget()
 end
 
 -- This run, not just its pane: a restart reuses the pane id. Blocks have no
@@ -345,6 +419,7 @@ local function sync_activity(skip: State?)
 			end
 		end
 	end
+	sync_widget()
 end
 
 local function fetch_detail(state: State, address: string, force: boolean?)
@@ -448,11 +523,29 @@ local function set_cursor(state: State, address: string?, index: number)
 	end
 end
 
+local function expand_ancestors(state: State, address: string)
+	local visited: { [string]: boolean } = {}
+	local cur: string? = address
+	while cur and not visited[cur] do
+		visited[cur] = true
+		local term = state.by_addr[cur]
+		if not term then break end
+		local parent = term.parent
+		if parent and parent ~= cur then
+			state.collapsed[parent] = nil
+		end
+		cur = parent
+	end
+end
+
 local function rebuild(state: State)
 	local terms: { Term } = state.terms or {}
 	state.rows = tree.build_rows(terms, state.by_addr, state.kids, {
 		filter = state.filter,
 		subtree = state.subtree,
+		search = if state.search ~= "" then state.search else nil,
+		sort = state.sort,
+		collapsed = if state.sort == "tree" then state.collapsed else nil,
 	})
 	for i, r in state.rows do
 		if r.term.address == state.cursor then
@@ -483,7 +576,10 @@ local function next_needs(state: State, step: number): boolean
 	if target then
 		state.inbox = false
 		state.subtree = nil
+		state.search = ""
+		state.searching = false
 		state.filter = "needs"
+		expand_ancestors(state, target.address)
 		set_cursor(state, target.address, 1)
 		rebuild(state)
 		set_notice(state, "Selected " .. label_of(target) .. (if stale
@@ -538,6 +634,48 @@ local function announce(events: { activity.Event })
 	end
 end
 
+local function sync_block_status(state: State)
+	local c = tree.counts(state.terms)
+	local block_state: BlockState
+	local opts: BlockStatus? = nil
+	local fp: string
+	if c.errors > 0 then
+		block_state = "error"
+		opts = { msg = c.errors .. " error" }
+		fp = "error:" .. c.errors
+	elseif c.blocked > 0 then
+		block_state = "blocked"
+		opts = { msg = c.blocked .. " blocked", kind = "question" }
+		fp = "blocked:" .. c.blocked
+	elseif c.working > 0 then
+		block_state = "working"
+		opts = { msg = c.working .. " working" }
+		fp = "working:" .. c.working
+	elseif c.all > 0 then
+		block_state = "done"
+		opts = { msg = c.all .. " terminals" }
+		fp = "done:" .. c.all
+	else
+		block_state = "idle"
+		fp = "idle"
+	end
+	if fp ~= state.last_block_status then
+		state.last_block_status = fp
+		pcall(function()
+			state.cx:status(block_state, opts)
+		end)
+	end
+end
+
+local function record_widget_sample(terms: { Term })
+	local c = tree.counts(terms)
+	local ratio = if c.all > 0 then math.clamp((c.working + c.blocked + c.errors) / c.all, 0, 1) else 0
+	table.insert(widget_series, ratio)
+	while #widget_series > WIDGET_SERIES_MAX do
+		table.remove(widget_series, 1)
+	end
+end
+
 -- Finished visibility is presentation only. The full snapshot drives status
 -- ages and history, including non-selected finishes while h is off.
 local function present(state: State)
@@ -564,9 +702,15 @@ local function present(state: State)
 		if by[address] then details[address] = detail end
 	end
 	state.details = details
+	local collapsed: { [string]: boolean } = {}
+	for address, is_col in state.collapsed do
+		if is_col and by[address] then collapsed[address] = true end
+	end
+	state.collapsed = collapsed
 	local pending = state.pending_next
 	state.pending_next = nil
 	if pending == nil or not next_needs(state, pending) then rebuild(state) end
+	sync_block_status(state)
 end
 
 local function apply(state: State, terms: { Term }, machines: { Machine }, remotes: number, request_at: number)
@@ -583,6 +727,7 @@ local function apply(state: State, terms: { Term }, machines: { Machine }, remot
 	local old = if cursor then state.by_addr[cursor] else nil
 	state.seen, state.observed = seen, terms
 	state.machines, state.remotes = machines, remotes
+	record_widget_sample(terms)
 	local events = activity.observe(terms, state.run, request_at)
 	for _, t in terms do
 		local detail = state.details[t.address]
@@ -755,17 +900,22 @@ local function switch_scope(state: State, value: string)
 	state.pending_next = nil
 	state.pending_detail = nil
 	state.pending_detail_force = nil
+	state.prune_busy = false
+	stop_log_tail(state)
 	cancel_all_request_timers(state)
 	state.requests = {}
 	state.terms = nil
 	state.observed = nil
 	state.by_addr, state.kids, state.rows = {}, {}, {}
 	state.cursor, state.subtree = nil, nil
+	state.search, state.searching = "", false
+	state.collapsed = {}
 	state.index = 1
 	state.details, state.seen = {}, {}
 	state.logs, state.last_stdout, state.fetched, state.problem = nil, nil, nil, nil
 	if state.detail_timer then state.detail_timer:cancel(); state.detail_timer = nil end
 	invalidate_artifacts(state)
+	sync_block_status(state)
 	local ok, saved = pcall(tern.kv.get, common.KV_PANE_SCOPES)
 	local entries: { any } = if ok and type(saved) == "table" then saved else {}
 	local next_entries: { any } = { { pane = state.cx.pane, run = run or "" } }
@@ -818,31 +968,74 @@ local function poll(state: State)
 	end)
 end
 
-local function read_logs(state: State, address: string?)
+local read_logs: (State, string?, boolean?) -> ()
+
+local function schedule_log_tail(state: State)
+	if state.log_tail_timer then
+		state.log_tail_timer:cancel()
+		state.log_tail_timer = nil
+	end
+	if not state.log_tail or state.logs == nil then
+		return
+	end
+	local target_addr = (state.logs :: Logs).address
+	state.log_tail_timer = tern.timer(LOG_TAIL_MS, function()
+		state.log_tail_timer = nil
+		if not alive(state) or not state.log_tail or state.logs == nil then
+			return
+		end
+		if (state.logs :: Logs).address ~= target_addr then
+			return
+		end
+		if state.read_busy then
+			schedule_log_tail(state)
+			return
+		end
+		read_logs(state, target_addr, true)
+	end)
+end
+
+read_logs = function(state: State, address: string?, silent: boolean?)
 	if state.read_busy then
-		state.pending_read = address or state.cursor
-		set_notice(state, "Waiting for the current read; the latest logs request is queued.", "muted")
+		if not silent then
+			state.pending_read = address or state.cursor
+			set_notice(state, "Waiting for the current read; the latest logs request is queued.", "muted")
+		end
 		return
 	end
 	local target = address or state.cursor
 	local t = if target then state.by_addr[target :: string] else nil
 	if not t then
-		set_notice(state, "No terminal selected.", "muted")
+		if silent then
+			stop_log_tail(state)
+			state.cx:render()
+		else
+			set_notice(state, "No terminal selected.", "muted")
+		end
 		return
 	end
 	local term: Term = t
+	local lines = state.log_lines
 	local previous = state.logs
-	local logs: Logs = {
-		address = term.address,
-		label = label_of(term),
-		text = if previous and previous.address == term.address then previous.text else nil,
-		error = nil,
-		loading = true,
-		at = nil,
-	}
-	state.logs = logs
+	local logs: Logs
+	if silent and previous and previous.address == term.address then
+		logs = previous
+	else
+		if previous and previous.address ~= term.address then
+			stop_log_tail(state)
+		end
+		logs = {
+			address = term.address,
+			label = label_of(term),
+			text = if previous and previous.address == term.address then previous.text else nil,
+			error = nil,
+			loading = true,
+			at = if previous and previous.address == term.address then previous.at else nil,
+		}
+		state.logs = logs
+	end
 	state.read_busy = true
-	local spawn_error = hc.run(hc.read_args(term.address, READ_LINES), READ_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run(hc.read_args(term.address, lines), READ_TIMEOUT_MS, function(result)
 		if not alive(state) then return end
 		state.read_busy = false
 		local pending = state.pending_read
@@ -854,29 +1047,35 @@ local function read_logs(state: State, address: string?)
 		logs.loading = false
 		logs.at = os.time()
 		if result.status == 0 then
-			logs.text = last_lines(result.stdout, READ_LINES)
+			logs.text = last_lines(result.stdout, lines)
 			logs.error = nil
 		else
 			logs.error = hc.failure(result, "hc read", READ_TIMEOUT_MS).text
 		end
 		state.cx:render()
-		if pending then read_logs(state, pending) end
+		if pending then
+			read_logs(state, pending)
+		elseif state.log_tail and state.logs == logs then
+			schedule_log_tail(state)
+		end
 	end)
 	if spawn_error then
 		state.read_busy = false
 		logs.loading = false
 		logs.error = "Tern could not start hc: " .. spawn_error
+		stop_log_tail(state)
 		state.cx:render()
 	end
 end
 
-local function act(state: State, verb: string, args: { string }, label: string)
+local function act(state: State, verb: string, args: { string }, label: string, invalidate_addr: string?)
 	if state.act_busy then
 		set_notice(state, "An action is still running; wait for its result.", "warning")
 		return
 	end
 	state.act_busy = true
-	set_notice(state, (if verb == "send" then "Sending to " else "Interrupting ") .. label .. "…", "muted")
+	local copy = ACTION_COPY[verb] or { pending = "Running " .. verb .. " on ", done = "Completed " .. verb .. " on " }
+	set_notice(state, copy.pending .. label .. "…", "muted")
 	local spawn_error = hc.run(args, ACT_TIMEOUT_MS, function(result)
 		if not alive(state) then
 			return
@@ -888,8 +1087,10 @@ local function act(state: State, verb: string, args: { string }, label: string)
 			if ok and type(data) == "table" then
 				said = str(data.what) or str(data.result) or str(data.status) or ""
 			end
-			local head = if verb == "send" then "Sent to " .. label else "Interrupted " .. label
-			set_notice(state, head .. (if said ~= "" then ": " .. string.sub(said, 1, 120) else "."), "success")
+			if invalidate_addr then
+				state.details[invalidate_addr] = nil
+			end
+			set_notice(state, copy.done .. label .. (if said ~= "" then ": " .. string.sub(said, 1, 120) else "."), "success")
 		else
 			set_notice(state, hc.failure(result, "hc " .. verb, ACT_TIMEOUT_MS).text, "error")
 		end
@@ -897,13 +1098,84 @@ local function act(state: State, verb: string, args: { string }, label: string)
 		if state.loading then
 			state.pending_refresh = true
 		end
-		refresh(state)
+		refresh(state, invalidate_addr ~= nil)
 	end)
 	if spawn_error then
 		state.act_busy = false
 		set_notice(state, "Tern could not start hc: " .. spawn_error, "error")
 		state.cx:render()
 	end
+end
+
+local function finished_terms(state: State): { Term }
+	local out: { Term } = {}
+	local observed: { Term } = state.observed or {}
+	for _, t in observed do
+		if t.state == "finished" then
+			table.insert(out, t)
+		end
+	end
+	return out
+end
+
+local function prune_finished(state: State)
+	if state.prune_busy or state.act_busy then
+		set_notice(state, "Wait for the current action to finish.", "warning")
+		return
+	end
+	local targets = finished_terms(state)
+	if #targets == 0 then
+		set_notice(state, "No finished terminals left to prune.", "muted")
+		return
+	end
+	state.prune_busy = true
+	local generation = state.scope_epoch
+	local total = #targets
+	local removed = 0
+	local failed = 0
+	set_notice(state, "Pruning " .. total .. " finished terminal" .. (if total == 1 then "" else "s") .. "…", "muted")
+	state.cx:render()
+
+	local function step(idx: number)
+		if not alive(state) or state.scope_epoch ~= generation then
+			state.prune_busy = false
+			return
+		end
+		if idx > total then
+			state.prune_busy = false
+			if failed == 0 then
+				set_notice(state, "Pruned " .. removed .. " finished terminal" .. (if removed == 1 then "" else "s") .. ".", "success")
+			else
+				set_notice(state, "Pruned " .. removed .. " of " .. total .. " finished terminals (" .. failed .. " failed).", "warning")
+			end
+			state.cx:render()
+			if state.loading then
+				state.pending_refresh = true
+			end
+			refresh(state, true)
+			return
+		end
+		local addr = targets[idx].address
+		local spawn_error = hc.run(hc.rm_args(addr), ACT_TIMEOUT_MS, function(result)
+			if not alive(state) or state.scope_epoch ~= generation then
+				state.prune_busy = false
+				return
+			end
+			if result.status == 0 then
+				removed += 1
+			else
+				failed += 1
+			end
+			step(idx + 1)
+		end)
+		if spawn_error then
+			state.prune_busy = false
+			set_notice(state, "Tern could not start hc: " .. spawn_error, "error")
+			state.cx:render()
+		end
+	end
+
+	step(1)
 end
 
 -- Views.
@@ -1021,6 +1293,9 @@ local function name_cell(r: Row, address: boolean): Cell
 	end
 	local name = shown_name(r)
 	table.insert(spans, ui.span(name, if r.depth == 0 then "strong" else nil))
+	if r.collapsed and r.hidden_descendants > 0 then
+		table.insert(spans, ui.span(" +" .. r.hidden_descendants, "muted mono"))
+	end
 	if t.name and address then
 		table.insert(spans, ui.span("  " .. shown_address(t), "muted mono"))
 	end
@@ -1046,7 +1321,8 @@ local function layout(state: State, cols: number): Layout
 	return tree.layout(state.rows, cols, {
 		width = width,
 		name_base = function(r: Row): number
-			return width(r.prefix) + width(machine_tag(r.term)) + width(shown_name(r))
+			local extra = if r.collapsed and r.hidden_descendants > 0 then 2 + #tostring(r.hidden_descendants) else 0
+			return width(r.prefix) + width(machine_tag(r.term)) + width(shown_name(r)) + extra
 		end,
 		name_addr_extra = function(t: Term): number
 			return if t.name then 2 + width(shown_address(t)) else 0
@@ -1219,6 +1495,9 @@ local function machines_view(state: State): Node?
 end
 
 local function empty_text(state: State): string
+	if state.search ~= "" then
+		return "No terminals match \"" .. state.search .. "\"."
+	end
 	local f = state.filter
 	local under = if state.subtree then " under " .. (state.subtree :: string) else ""
 	if f == "needs" then
@@ -1231,9 +1510,46 @@ local function empty_text(state: State): string
 	return "No terminals" .. under .. "."
 end
 
+local function row_menu(state: State, r: Row): { string }
+	local t = r.term
+	local s = status_of(t)
+	local items: { string } = { "Watch", "Attach", "Logs" }
+	if t.state == "live" then
+		table.insert(items, "Send…")
+		table.insert(items, "Send keys…")
+		table.insert(items, "Label…")
+	end
+	table.insert(items, "Copy address")
+	if t.cwd ~= "" then
+		table.insert(items, "Copy worktree")
+	end
+	if not is_remote(t.address) and t.cwd ~= "" then
+		table.insert(items, "Worktree")
+		table.insert(items, "Start agent here…")
+	end
+	if r.has_children and state.sort == "tree" then
+		table.insert(items, "Toggle collapse")
+	end
+	if #(state.kids[t.address] or {}) > 0 or state.subtree == t.address then
+		table.insert(items, "Focus subtree")
+	end
+	if s == "blocked" or s == "error" then
+		table.insert(items, "Ask Carly")
+	end
+	if interruptible(t) then
+		table.insert(items, "Interrupt…")
+	end
+	if t.state == "live" then
+		table.insert(items, "Kill…")
+	else
+		table.insert(items, "Remove")
+	end
+	return items
+end
+
 local function table_view(state: State, lay: Layout): Node
 	local terms: { Term } = state.terms or {}
-	if #terms == 0 and state.filter == "all" and not state.subtree then
+	if #terms == 0 and state.filter == "all" and not state.subtree and state.search == "" then
 		local hidden = state.hidden
 		local text = if state.finished then "hc has no terminals here."
 			elseif hidden > 0 then hidden .. " finished terminals are hidden."
@@ -1279,7 +1595,12 @@ local function table_view(state: State, lay: Layout): Node
 		if lay.where then
 			table.insert(cells, where_cell(t))
 		end
-		table.insert(rows, { id = t.address, cells = cells, title = if t.cwd ~= "" then t.cwd else nil })
+		table.insert(rows, {
+			id = t.address,
+			cells = cells,
+			menu = row_menu(state, r),
+			title = if t.cwd ~= "" then t.cwd else nil,
+		})
 	end
 	local node = ui.table(cols, rows, { selectable = true, selected = state.cursor, empty = empty_text(state) })
 	local p: { [string]: any } = node.p or {}
@@ -1320,6 +1641,36 @@ local function fixed(node: Node): Node
 	return node
 end
 
+local function search_view(state: State): Node?
+	if not state.searching and state.search == "" then
+		return nil
+	end
+	local terms: { Term } = state.terms or {}
+	local spans: { Span | string } = {}
+	if state.searching then
+		table.insert(spans, ui.span("/ ", "accent strong"))
+		if state.search ~= "" then
+			table.insert(spans, ui.span(state.search, "mono"))
+		end
+		table.insert(spans, ui.span("▎", "accent"))
+	else
+		table.insert(spans, ui.span("Filter: ", "muted"))
+		table.insert(spans, ui.span(state.search, "mono strong"))
+	end
+	table.insert(spans, ui.span("  " .. #state.rows .. " of " .. #terms, "muted"))
+	return ui.node("row", {
+		key = "search",
+		role = "herd.search",
+		tone = if state.searching then "accent" else nil,
+		justify = "between",
+		align = "center",
+		gap = "sm",
+	}, {
+		ui.node("text", { key = "query", spans = spans }),
+		button("Clear", "clear_search", { variant = "quiet", size = "sm", keys = { "esc" } }),
+	})
+end
+
 local function toolbar_view(state: State): Node?
 	local terms: { Term } = state.terms or {}
 	local shown = #state.rows
@@ -1330,15 +1681,40 @@ local function toolbar_view(state: State): Node?
 	elseif state.filter ~= "all" then
 		text = shown .. " of " .. #terms .. " shown"
 	end
+	local finished = #finished_terms(state)
+	local is_sorted = state.sort ~= "tree"
+	if #terms == 0 and finished == 0 and not state.subtree and state.filter == "all" and state.search == "" and not is_sorted then
+		return nil
+	end
+	local controls: { Node } = {
+		button("Sort: " .. common.SORT_LABELS[state.sort], "sort", {
+			variant = "quiet",
+			size = "sm",
+			on = is_sorted,
+			keys = { "S" },
+			title = "Cycle sort order: Tree / Urgency / Turns / Name (Shift+S)",
+		}),
+	}
+	if finished > 0 then
+		table.insert(controls, button("Prune finished…", "prune_finished", {
+			variant = "quiet",
+			size = "sm",
+			busy = state.prune_busy,
+			keys = { "R" },
+			title = "Remove " .. finished .. " finished terminal record(s) with hc rm",
+		}))
+	end
+	if state.subtree then
+		table.insert(controls, button("Clear focus", "clear_focus", { variant = "quiet", size = "sm", keys = { "esc" } }))
+	end
 	local children: { Node } = {}
 	if text then
 		table.insert(children, ui.node("text", { key = "about", spans = { ui.span(text :: string, "muted") } }))
+	else
+		table.insert(children, ui.node("text", { key = "about", spans = { ui.span(shown .. " shown", "muted") } }))
 	end
-	if state.subtree then
-		table.insert(children, button("Clear focus", "clear_focus", { variant = "quiet", keys = { "esc" } }))
-	end
-	if #children == 0 then return nil end
-	return ui.node("row", { key = "bar", justify = "between", align = "center", gap = "md" }, children)
+	table.insert(children, ui.node("row", { key = "controls", gap = "sm", align = "center", wrap = true }, controls))
+	return ui.node("row", { key = "bar", role = "herd.toolbar", justify = "between", align = "center", gap = "md", wrap = true }, children)
 end
 
 local function selected(state: State): Term?
@@ -1449,6 +1825,22 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 	if info and info.run then
 		table.insert(items, fact("Run", ui.span(info.run :: string, "mono")))
 	end
+	if info and info.labels then
+		local label_keys: { string } = {}
+		for k in info.labels do
+			if k ~= "run" then
+				table.insert(label_keys, k)
+			end
+		end
+		if #label_keys > 0 then
+			table.sort(label_keys)
+			local pairs_text: { string } = {}
+			for _, k in label_keys do
+				table.insert(pairs_text, k .. "=" .. info.labels[k])
+			end
+			table.insert(items, fact("Labels", ui.span(table.concat(pairs_text, "  "), "mono")))
+		end
+	end
 
 	local body: { Node } = {}
 	table.insert(body, ui.node("row", { key = "end", gap = "sm" }, {
@@ -1501,12 +1893,14 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 	local safe_rows: { Node } = {
 		ui.node("row", { key = "use", gap = "sm", wrap = true }, {
 			button("Attach", "attach", { size = "sm", keys = { "a" }, title = "Open an interactive attach pane" }),
-			button("Logs", "logs", { size = "sm", keys = { "l" }, title = "Read the last 40 lines once" }),
+			button("Logs", "logs", { size = "sm", keys = { "l" }, title = "Read the last " .. state.log_lines .. " lines" }),
 			button("Send…", "send", { size = "sm", keys = { "s" }, title = "Send a prompt with hc send", disabled = if term.state == "live" then nil else "It has finished" }),
+			button("Keys…", "keys", { size = "sm", keys = { "e" }, title = "Send raw keys with hc keys", disabled = if term.state == "live" then nil else "It has finished" }),
 		}),
 		ui.node("row", { key = "go", gap = "sm", wrap = true }, {
 			button("Worktree", "worktree", { size = "sm", keys = { "w" }, title = "Open this worktree in a Git block", disabled = why_not_tree }),
 			button("Focus subtree", "focus", { size = "sm", keys = { "f" }, title = "Show only this terminal and its children", on = state.subtree == term.address, disabled = if children == 0 and state.subtree ~= term.address then "No child terminals" else nil }),
+			button("Label…", "label", { size = "sm", keys = { "L" }, title = "Set or remove hc labels (Shift+L)", disabled = if term.state == "live" then nil else "It has finished" }),
 		}),
 	}
 	if #viewer_buttons > 0 then
@@ -1517,16 +1911,37 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 		table.insert(safe_rows, ui.node("row", { key = "artifacts", gap = "sm", wrap = true }, artifact_buttons))
 		facts += 2
 	end
+	if s == "blocked" or s == "error" then
+		table.insert(safe_rows, ui.node("row", { key = "carly", gap = "sm", wrap = true }, {
+			button("Ask Carly", "ask_carly", { size = "sm", icon = "sparkle", title = "Ask Carly about this " .. s .. " terminal" }),
+		}))
+		facts += 2
+	end
+	local danger_buttons: { Node } = {}
+	if term.state == "live" then
+		table.insert(danger_buttons, button("Interrupt…", "interrupt", {
+			size = "sm",
+			variant = "danger",
+			keys = { "x" },
+			disabled = why_not_interrupt,
+		}))
+		table.insert(danger_buttons, button("Kill…", "kill", {
+			size = "sm",
+			variant = "danger",
+			keys = { "K" },
+			title = "Terminate this terminal with hc kill (Shift+K)",
+		}))
+	else
+		table.insert(danger_buttons, button("Remove", "rm", {
+			size = "sm",
+			variant = "danger",
+			keys = { "R" },
+			title = "Remove this finished terminal record with hc rm (Shift+R)",
+		}))
+	end
 	table.insert(body, ui.node("col", { key = "actions", role = "herd.actions", gap = "md" }, {
 		ui.node("col", { key = "safe", gap = "sm" }, safe_rows),
-		ui.node("row", { key = "danger", gap = "sm", justify = "end" }, {
-			button("Interrupt…", "interrupt", {
-				size = "sm",
-				variant = "danger",
-				keys = { "x" },
-				disabled = why_not_interrupt,
-			}),
-		}),
+		ui.node("row", { key = "danger", gap = "sm", justify = "end", wrap = true }, danger_buttons),
 	}))
 	if state.artifact.error then
 		table.insert(body, ui.text(ui.span(state.artifact.error :: string, "muted")))
@@ -1542,7 +1957,11 @@ end
 
 local function logs_view(state: State, logs: Logs): Node
 	local narrow_logs = state.cx.cols < NARROW_COLS
-	local meta: { Span | string } = { ui.span(if narrow_logs then READ_LINES .. " lines" else "last " .. READ_LINES .. " lines", "muted") }
+	local lines = state.log_lines
+	local meta: { Span | string } = { ui.span(if narrow_logs then lines .. " lines" else "last " .. lines .. " lines", "muted") }
+	if state.log_tail then
+		table.insert(meta, ui.span(" · live", "accent"))
+	end
 	if logs.loading then
 		table.insert(meta, ui.span(if narrow_logs then " · …" else " · reading…", "muted"))
 	elseif logs.at then
@@ -1552,7 +1971,25 @@ local function logs_view(state: State, logs: Logs): Node
 		table.insert(meta, ui.span(" · gone from hc ls", "warning"))
 	end
 	local body: { Node } = {
-		ui.node("row", { key = "end", gap = "sm" }, {
+		ui.node("row", { key = "end", gap = "sm", wrap = true }, {
+			button(if state.log_tail then "Pause live" else "Live", "logs_tail", {
+				variant = "quiet",
+				size = "sm",
+				on = state.log_tail,
+				keys = { "t" },
+				title = "Toggle live-tailing logs every 1.5s (T)",
+			}),
+			button(lines .. " lines", "logs_depth", {
+				variant = "quiet",
+				size = "sm",
+				title = "Cycle log line depth (40 / 120 / 300)",
+			}),
+			button("Copy", "logs_copy", {
+				variant = "quiet",
+				size = "sm",
+				disabled = logs.text == nil or logs.text == "",
+				title = "Copy log output to clipboard",
+			}),
 			button("Read again", "logs_again", { variant = "quiet", size = "sm", keys = { "l" } }),
 			button("Close", "close_logs", { variant = "quiet", size = "sm", keys = { "esc" } }),
 		}),
@@ -1561,16 +1998,17 @@ local function logs_view(state: State, logs: Logs): Node
 		table.insert(body, ui.text(ui.span(logs.error :: string, "error")))
 	end
 	if logs.text then
-		local fit = math.clamp(math.floor(state.cx.rows / 2), MIN_LOG_LINES, READ_LINES)
+		local fit = math.clamp(math.floor(state.cx.rows / 2), MIN_LOG_LINES, math.min(lines, 40))
 		table.insert(body, ui.node("scroll", { key = "out", role = "herd.logbox", stick = "end", noun = "line", max = { h = fit .. "lines" } }, {
 			ui.ansi(logs.text :: string),
 		}))
 	elseif logs.loading then
-		table.insert(body, ui.node("shimmer", { text = "hc read " .. logs.address .. " --lines " .. READ_LINES }))
+		table.insert(body, ui.node("shimmer", { text = "hc read " .. logs.address .. " --lines " .. lines }))
 	end
 	return ui.card({ ui.span(logs.label, "strong") }, body, {
 		key = "logs",
 		role = "herd.logs",
+		tone = if state.log_tail then "accent" else nil,
 		icon = "terminal",
 		meta = meta,
 		["end"] = "main.page.logs.end",
@@ -1660,12 +2098,15 @@ end
 
 local LEGEND: { { string } } = {
 	{ "↑↓", "select" },
-	{ "home/end", "jump" },
+	{ "/", "search" },
+	{ "S", "sort" },
+	{ "space", "fold" },
 	{ "1–4 tab", "filter" },
 	{ "[/]", "needs you" },
 }
 local LEGEND_SHORT: { { string } } = {
 	{ "↑↓", "select" },
+	{ "/", "search" },
 	{ "tab", "filter" },
 	{ "[/]", "needs" },
 }
@@ -1731,6 +2172,131 @@ local function toggle_subtree(state: State)
 		state.subtree = t.address
 	end
 	rebuild(state)
+end
+
+local function selected_row(state: State): Row?
+	local r = state.rows[state.index]
+	if r and r.term.address == state.cursor then
+		return r
+	end
+	if state.cursor then
+		for i, row in state.rows do
+			if row.term.address == state.cursor then
+				state.index = i
+				return row
+			end
+		end
+	end
+	return nil
+end
+
+local function select_address(state: State, address: string): boolean
+	for i, r in state.rows do
+		if r.term.address == address then
+			move(state, i)
+			return true
+		end
+	end
+	return false
+end
+
+local function cycle_sort(state: State)
+	local cur = state.sort
+	local next_mode: common.SortMode = if cur == "tree" then "urgency"
+		elseif cur == "urgency" then "turns"
+		elseif cur == "turns" then "name"
+		else "tree"
+	state.sort = next_mode
+	rebuild(state)
+	pcall(function() state.cx:save() end)
+	set_notice(state, "Sorted by " .. common.SORT_LABELS[next_mode] .. ".", "muted")
+end
+
+local function toggle_collapse(state: State)
+	if state.sort ~= "tree" then return end
+	local row = selected_row(state)
+	if not row or not row.has_children then return end
+	local addr = row.term.address
+	if state.collapsed[addr] then
+		state.collapsed[addr] = nil
+	else
+		state.collapsed[addr] = true
+	end
+	rebuild(state)
+end
+
+local function jump_to_parent(state: State)
+	local t = selected(state)
+	if not t or not t.parent then
+		set_notice(state, "No parent terminal in view", "muted")
+		return
+	end
+	local parent_addr = t.parent :: string
+	if select_address(state, parent_addr) then
+		return
+	end
+	local parent = state.by_addr[parent_addr]
+	if parent then
+		if state.subtree and state.subtree ~= parent_addr then
+			state.subtree = nil
+		end
+		if not tree.matches(state.filter, parent) then
+			state.filter = "all"
+		end
+		state.search = ""
+		state.searching = false
+		expand_ancestors(state, parent_addr)
+		state.collapsed[parent_addr] = nil
+		set_cursor(state, parent_addr, 1)
+		rebuild(state)
+		if state.cursor == parent_addr then
+			return
+		end
+	end
+	set_notice(state, "No parent terminal in view", "muted")
+end
+
+local function clip_utf8_plain(s: string, max_chars: number): string
+	local len = utf8.len(s)
+	if len == nil then
+		return string.sub(s, 1, max_chars)
+	end
+	if len <= max_chars then
+		return s
+	end
+	local cut = utf8.offset(s, max_chars + 1)
+	return if cut then string.sub(s, 1, cut - 1) else s
+end
+
+local function toggle_log_tail(state: State)
+	if state.logs == nil then
+		local t = selected(state)
+		if not t then
+			set_notice(state, "No terminal selected.", "muted")
+			return
+		end
+		state.log_tail = true
+		read_logs(state, t.address)
+		return
+	end
+	if state.log_tail then
+		stop_log_tail(state)
+		set_notice(state, "Paused live logs.", "muted")
+	else
+		state.log_tail = true
+		read_logs(state, (state.logs :: Logs).address, true)
+		schedule_log_tail(state)
+		set_notice(state, "Live-tailing logs every 1.5s.", "muted")
+	end
+end
+
+local function cycle_log_depth(state: State)
+	local at = table.find(LOG_DEPTHS, state.log_lines) or 1
+	state.log_lines = LOG_DEPTHS[(at % #LOG_DEPTHS) + 1]
+	pcall(function() state.cx:save() end)
+	if state.logs then
+		read_logs(state, (state.logs :: Logs).address)
+	end
 end
 
 local function toggle_finished(state: State)
@@ -1817,48 +2383,122 @@ local function fresh_name(state: State, base: string): string
 	return base .. "-" .. tostring(os.time())
 end
 
-local function ask_start_agent(state: State)
+local function clean_name_base(raw: string): string
+	local base = common.leaf(raw)
+	base = string.gsub(string.lower(base), "%.exe$", "")
+	base = string.gsub(base, "[^%w_%-]", "-")
+	base = string.gsub(base, "%-+", "-")
+	base = string.match(base, "^%-*(.-)%-*$") or ""
+	if base == "" then
+		return "term"
+	end
+	return string.sub(base, 1, 24)
+end
+
+local function ask_start_agent(state: State, cwd: string?)
 	for _, pending in state.requests do
 		if pending.verb == "start_agent" then return end
 	end
-	local options = agent_options()
-	if #options == 0 then
-		set_notice(state, "No agent CLI is installed for Herd to start.", "warning")
-		return
+	local target_cwd = if cwd and cwd ~= "" and common.is_absolute(cwd) then cwd else nil
+	local generation = state.scope_epoch
+	local function open_picker(templates: { common.TemplateOption })
+		if not alive(state) or state.scope_epoch ~= generation then return end
+		for _, pending in state.requests do
+			if pending.verb == "start_agent" then return end
+		end
+		local request = enqueue_window(state, "start_agent", "", "an agent")
+		if request then
+			request.agents = agent_options()
+			request.templates = templates
+			request.cwd = target_cwd
+		end
+		state.cx:render()
 	end
-	local request = enqueue_window(state, "start_agent", "", "an agent")
-	if request then request.agents = options end
-	state.cx:render()
+	local spawn_error = hc.run(hc.templates_args(), TEMPLATES_TIMEOUT_MS, function(result)
+		if not alive(state) or state.scope_epoch ~= generation then return end
+		local templates: { common.TemplateOption }
+		if result.status == 0 then
+			templates = hc.parse_templates(result.stdout)
+			state.templates_cache = templates
+		else
+			templates = state.templates_cache or {}
+		end
+		open_picker(templates)
+	end)
+	if spawn_error then
+		open_picker(state.templates_cache or {})
+	end
 end
 
-local function start_agent(state: State, id: string)
+local function start_agent(state: State, data: { [string]: any })
 	if state.start_busy then
 		set_notice(state, "An agent is still starting; wait for its result.", "warning")
 		return
 	end
-	local chosen: common.AgentOption? = nil
-	for _, option in common.AGENTS do
-		if option.id == id then chosen = option; break end
-	end
-	if chosen == nil then
-		set_notice(state, "Unknown agent: " .. id, "error")
+	local target_cwd = if str(data.cwd) and common.is_absolute(data.cwd) then data.cwd :: string else state.cx.cwd
+	local name: string
+	local display_label: string
+	local command: { string }
+	if str(data.id) then
+		local id = data.id :: string
+		local chosen: common.AgentOption? = nil
+		for _, option in common.AGENTS do
+			if option.id == id then chosen = option; break end
+		end
+		if chosen == nil then
+			set_notice(state, "Unknown agent: " .. id, "error")
+			return
+		end
+		local option = chosen :: common.AgentOption
+		name = fresh_name(state, option.id)
+		display_label = option.label
+		command = { option.command }
+		local extra_args: { string } = option.args or {}
+		for _, extra in extra_args do
+			table.insert(command, extra)
+		end
+	elseif str(data.template) then
+		local tpl = data.template :: string
+		if #tpl > 128 or string.find(tpl, "%c") then
+			set_notice(state, "Invalid template name.", "error")
+			return
+		end
+		name = fresh_name(state, clean_name_base(tpl))
+		display_label = tpl
+		command = { tpl }
+	elseif data.shell == true then
+		name = fresh_name(state, "shell")
+		display_label = "shell"
+		command = {}
+	elseif type(data.command) == "table" then
+		local argv: { string } = {}
+		for _, part in data.command do
+			if type(part) ~= "string" or part == "" or string.find(part, "[%z\r\n]") or #argv >= 32 then
+				set_notice(state, "Invalid custom command arguments.", "error")
+				return
+			end
+			table.insert(argv, part)
+		end
+		if #argv == 0 then
+			set_notice(state, "Custom command cannot be empty.", "warning")
+			return
+		end
+		local base = if str(data.name) then clean_name_base(data.name :: string) else clean_name_base(argv[1])
+		name = fresh_name(state, base)
+		display_label = argv[1]
+		command = argv
+	else
+		set_notice(state, "Unsupported start request.", "error")
 		return
-	end
-	local option = chosen :: common.AgentOption
-	local name = fresh_name(state, option.id)
-	local command: { string } = { option.command }
-	local extra_args: { string } = option.args or {}
-	for _, extra in extra_args do
-		table.insert(command, extra)
 	end
 	local args = hc.run_agent_args({
 		name = name,
-		cwd = state.cx.cwd,
+		cwd = target_cwd,
 		run = state.run,
 		command = command,
 	})
 	state.start_busy = true
-	set_notice(state, "Starting " .. option.label .. "…", "muted")
+	set_notice(state, "Starting " .. display_label .. "…", "muted")
 	state.cx:render()
 	local spawn_error = hc.run(args, START_TIMEOUT_MS, function(result)
 		if not alive(state) then return end
@@ -1870,20 +2510,20 @@ local function start_agent(state: State, id: string)
 		end
 		local address: string? = nil
 		local said_name: string? = nil
-		local ok, data = pcall(tern.json.decode, result.stdout)
-		if ok and type(data) == "table" then
-			address = str(data.address)
-			said_name = str(data.name)
+		local ok, decoded = pcall(tern.json.decode, result.stdout)
+		if ok and type(decoded) == "table" then
+			address = str(decoded.address)
+			said_name = str(decoded.name)
 		end
 		if address == nil then
-			set_notice(state, "hc started " .. option.label .. " but printed no address; check hc ls.", "warning")
+			set_notice(state, "hc started " .. display_label .. " but printed no address; check hc ls.", "warning")
 			state.cx:render()
 			refresh(state, true)
 			return
 		end
 		local started = address :: string
 		local label = (said_name or name) .. " (" .. started .. ")"
-		set_notice(state, "Started " .. option.label .. " as " .. label .. ".", "success")
+		set_notice(state, "Started " .. display_label .. " as " .. label .. ".", "success")
 		state.inbox = false
 		set_cursor(state, started, 1)
 		enqueue_window(state, "attach_new", started, label)
@@ -2028,11 +2668,32 @@ local function choose_scope(state: State)
 	end
 end
 
+local function clean_inline(text: string, max_len: number): string
+	local one = string.gsub(text, "[%c]+", " ")
+	one = string.gsub(one, "%s+", " ")
+	one = string.match(one, "^%s*(.-)%s*$") or ""
+	return clip_utf8_plain(one, max_len)
+end
+
 -- Ask one window to do `verb` for the selected terminal. Never broadcast an
 -- open effect: replicas without window.luau would launch a system browser.
 local function ask_window(state: State, verb: string)
 	if verb == "scope" then
 		choose_scope(state)
+		return
+	end
+	if verb == "prune_finished" then
+		local finished = finished_terms(state)
+		if #finished == 0 then
+			set_notice(state, "No finished terminals to prune.", "muted")
+			return
+		end
+		if state.prune_busy then
+			set_notice(state, "Prune is already running.", "warning")
+			return
+		end
+		local req = enqueue_window(state, "prune_finished", "", #finished .. " finished terminals")
+		if req then req.count = #finished end
 		return
 	end
 	local t = selected(state)
@@ -2045,8 +2706,8 @@ local function ask_window(state: State, verb: string)
 		set_notice(state, label_of(term) .. " is " .. status_of(term) .. "; nothing to interrupt.", "muted")
 		return
 	end
-	if verb == "send" and term.state ~= "live" then
-		set_notice(state, label_of(term) .. " has finished; nothing reads a prompt.", "muted")
+	if (verb == "send" or verb == "keys" or verb == "kill" or verb == "label") and term.state ~= "live" then
+		set_notice(state, label_of(term) .. " has finished.", "muted")
 		return
 	end
 	if verb == "worktree" then
@@ -2059,6 +2720,32 @@ local function ask_window(state: State, verb: string)
 			return
 		end
 		enqueue_window(state, verb, term.cwd, short_of(term))
+		return
+	end
+	if verb == "label" then
+		local req = enqueue_window(state, "label", term.address, label_of(term))
+		if req then
+			local detail = state.details[term.address]
+			local info = if detail then detail.info else nil
+			if info and info.labels then
+				req.labels = table.clone(info.labels)
+			elseif state.run then
+				req.labels = { run = state.run :: string }
+			end
+		end
+		return
+	end
+	if verb == "ask_carly" then
+		local detail = state.details[term.address]
+		local info = if detail then detail.info else nil
+		local msg = if info and info.status_msg then clean_inline(info.status_msg, 180) else nil
+		local summary_text = "Herd terminal " .. clean_inline(label_of(term), 80)
+			.. " (" .. clean_inline(term.agent, 40) .. ") is " .. status_of(term)
+			.. (if msg and msg ~= "" then ": " .. msg else "")
+			.. (if term.cwd ~= "" then " in " .. clean_inline(tilde(term.cwd), 100) else "")
+			.. ". Please inspect what it needs."
+		local req = enqueue_window(state, "ask_carly", term.address, label_of(term))
+		if req then req.summary_text = summary_text end
 		return
 	end
 	enqueue_window(state, verb, term.address, label_of(term))
@@ -2159,9 +2846,23 @@ local function on_action(state: State, _cx: BlockCx, act_name: string, value: st
 		state.clear_armed = nil
 	elseif act_name == "start_agent" then
 		ask_start_agent(state)
+	elseif act_name == "start_agent_here" then
+		local t = selected(state)
+		if t and is_remote(t.address) then
+			set_notice(state, label_of(t) .. " runs on another machine; local agents start here only.", "muted")
+		elseif t and t.cwd ~= "" and common.is_absolute(t.cwd) then
+			ask_start_agent(state, t.cwd)
+		else
+			ask_start_agent(state)
+		end
+	elseif act_name == "herd_start_in_dir" and value then
+		local ok, data = pcall(tern.json.decode, value)
+		if ok and type(data) == "table" and str(data.cwd) and common.is_absolute(data.cwd) then
+			ask_start_agent(state, data.cwd :: string)
+		end
 	elseif act_name == "herd_start" and value then
 		local ok, data = pcall(tern.json.decode, value)
-		if ok and type(data) == "table" and str(data.id) then start_agent(state, data.id :: string) end
+		if ok and type(data) == "table" then start_agent(state, data) end
 	elseif act_name == "scope" then
 		ask_window(state, "scope")
 	elseif act_name == "herd_scope" and value then
@@ -2173,14 +2874,62 @@ local function on_action(state: State, _cx: BlockCx, act_name: string, value: st
 		toggle_finished(state)
 	elseif act_name == "mute" then
 		toggle_mute(state)
+	elseif act_name == "sort" then
+		cycle_sort(state)
+	elseif act_name == "clear_search" then
+		state.search = ""
+		state.searching = false
+		rebuild(state)
+	elseif act_name == "toggle_collapse" then
+		toggle_collapse(state)
+	elseif act_name == "copy_address" then
+		local t = selected(state)
+		if t then
+			state.cx:copy(t.address)
+			set_notice(state, "Copied address " .. t.address, "muted")
+		else
+			set_notice(state, "No terminal selected.", "muted")
+		end
+	elseif act_name == "copy_cwd" then
+		local t = selected(state)
+		if t and t.cwd ~= "" then
+			state.cx:copy(t.cwd)
+			set_notice(state, "Copied worktree path", "muted")
+		elseif t then
+			set_notice(state, "hc reports no working directory for " .. label_of(t) .. ".", "muted")
+		else
+			set_notice(state, "No terminal selected.", "muted")
+		end
+	elseif act_name == "jump_parent" then
+		jump_to_parent(state)
+	elseif act_name == "rm" then
+		local t = selected(state)
+		if not t then
+			set_notice(state, "No terminal selected.", "muted")
+		elseif t.state == "live" then
+			set_notice(state, label_of(t) .. " is still live; kill it first.", "warning")
+		else
+			act(state, "rm", hc.rm_args(t.address), label_of(t))
+		end
 	elseif act_name == "watch" or act_name == "attach" or act_name == "float" or act_name == "dock" or act_name == "park"
-		or act_name == "send" or act_name == "interrupt" or act_name == "worktree" then
+		or act_name == "send" or act_name == "keys" or act_name == "interrupt" or act_name == "kill"
+		or act_name == "label" or act_name == "ask_carly" or act_name == "prune_finished" or act_name == "worktree" then
 		ask_window(state, act_name)
 	elseif act_name == "logs" then
 		read_logs(state)
 	elseif act_name == "logs_again" and state.logs then
 		read_logs(state, (state.logs :: Logs).address)
+	elseif act_name == "logs_tail" then
+		toggle_log_tail(state)
+	elseif act_name == "logs_depth" then
+		cycle_log_depth(state)
+	elseif act_name == "logs_copy" then
+		if state.logs and state.logs.text and state.logs.text ~= "" then
+			state.cx:copy(state.logs.text :: string)
+			set_notice(state, "Copied logs", "muted")
+		end
 	elseif act_name == "close_logs" then
+		stop_log_tail(state)
 		state.logs = nil
 	elseif act_name == "focus" then
 		toggle_subtree(state)
@@ -2197,6 +2946,24 @@ local function on_action(state: State, _cx: BlockCx, act_name: string, value: st
 				act(state, "send", hc.send_args(data.address, data.text), label_of(t))
 			end
 		end
+	elseif act_name == "herd_keys" and value then
+		local ok, data = pcall(tern.json.decode, value)
+		if not ok or type(data) ~= "table" or data.generation ~= state.scope_epoch or not str(data.address) or type(data.keys) ~= "table" then return end
+		local t = state.by_addr[data.address]
+		if not t or t.state ~= "live" then
+			set_notice(state, "Not sent: " .. data.address .. " is no longer live.", "warning")
+			return
+		end
+		local clean_keys: { string } = {}
+		for _, k in data.keys do
+			if type(k) ~= "string" or k == "" or #k > 64 or string.find(k, "%c") or #clean_keys >= 16 then
+				set_notice(state, "Invalid key sequence.", "warning")
+				return
+			end
+			table.insert(clean_keys, k)
+		end
+		if #clean_keys == 0 then return end
+		act(state, "keys", hc.keys_args(data.address, clean_keys), label_of(t))
 	elseif act_name == "herd_interrupt" and value and value ~= "" then
 		local ok, data = pcall(tern.json.decode, value)
 		if not ok or type(data) ~= "table" or data.generation ~= state.scope_epoch or type(data.address) ~= "string" then return end
@@ -2208,6 +2975,38 @@ local function on_action(state: State, _cx: BlockCx, act_name: string, value: st
 		else
 			act(state, "interrupt", hc.interrupt_args(data.address), label_of(t))
 		end
+	elseif act_name == "herd_kill" and value and value ~= "" then
+		local ok, data = pcall(tern.json.decode, value)
+		if not ok or type(data) ~= "table" or data.generation ~= state.scope_epoch or type(data.address) ~= "string" then return end
+		local t = state.by_addr[data.address]
+		if not t or t.state ~= "live" then
+			set_notice(state, "Not killed: " .. data.address .. " is no longer live.", "warning")
+		else
+			act(state, "kill", hc.kill_args(data.address), label_of(t))
+		end
+	elseif act_name == "herd_prune_finished" and value and value ~= "" then
+		local ok, data = pcall(tern.json.decode, value)
+		if not ok or type(data) ~= "table" or data.generation ~= state.scope_epoch then return end
+		prune_finished(state)
+	elseif act_name == "herd_label" and value and value ~= "" then
+		local ok, data = pcall(tern.json.decode, value)
+		if not ok or type(data) ~= "table" or data.generation ~= state.scope_epoch or not str(data.address) or type(data.pairs) ~= "table" then return end
+		local t = state.by_addr[data.address]
+		if not t or t.state ~= "live" then
+			set_notice(state, "Labels not updated: " .. data.address .. " is no longer live.", "warning")
+			return
+		end
+		local clean_pairs: { string } = {}
+		for _, pair in data.pairs do
+			if type(pair) ~= "string" or #pair > 128 or string.find(pair, "%s")
+				or not string.match(pair, "^[%w_%-%.]+=[^%c]*$") or #clean_pairs >= 8 then
+				set_notice(state, "Invalid label pair; use up to 8 k=v entries (k= removes).", "warning")
+				return
+			end
+			table.insert(clean_pairs, pair)
+		end
+		if #clean_pairs == 0 then return end
+		act(state, "label", hc.label_args(data.address, clean_pairs), label_of(t), data.address)
 	end
 end
 
@@ -2228,7 +3027,8 @@ tern.block.define("herd", {
 				run = v
 			end
 			local action = string.match(a, "^initial_action=(.+)$")
-			if action == "scope" or action == "start_agent" or action == "herd_next=1" or action == "herd_next=-1" then
+			if action == "scope" or action == "start_agent" or action == "herd_next=1" or action == "herd_next=-1"
+				or (action ~= nil and string.sub(action, 1, 18) == "herd_start_in_dir=") then
 				initial_action = action
 			end
 		end
@@ -2272,6 +3072,10 @@ tern.block.define("herd", {
 			timer = nil,
 			filter = if filter and FILTER_LABEL[filter] then filter else "all",
 			subtree = str(s.subtree),
+			sort = valid_sort(s.sort),
+			search = "",
+			searching = false,
+			collapsed = {},
 			finished = s.finished == true,
 			muted = s.muted == true,
 			seen = {},
@@ -2300,14 +3104,21 @@ tern.block.define("herd", {
 			act_busy = false,
 			start_busy = false,
 			scope_busy = false,
+			prune_busy = false,
+			templates_cache = nil,
 			pending_read = nil,
 			pending_next = nil,
+			log_lines = valid_log_lines(s.log_lines),
+			log_tail = false,
+			log_tail_timer = nil,
 			logs = nil,
 			notice = nil,
+			last_block_status = nil,
 			requests = {},
 			request_timers = {},
 		}
 		running[cx.pane] = state
+		sync_widget()
 		refresh(state)
 		poll(state)
 		-- Launch actions are for the first init only, never replayed on restore.
@@ -2341,6 +3152,8 @@ tern.block.define("herd", {
 			local n = #state.rows
 			local natural = table_h(n + 1)
 			local list_children: { Node } = {}
+			local search_bar = search_view(state)
+			if search_bar then table.insert(list_children, fixed(search_bar)) end
 			local toolbar = toolbar_view(state)
 			if toolbar then table.insert(list_children, fixed(toolbar)) end
 			table.insert(list_children, table_box(state, lay, floor ~= nil))
@@ -2380,6 +3193,17 @@ tern.block.define("herd", {
 			table.insert(main, ui.node("skeleton", { key = "stats", shape = "card", tiles = 4 }))
 			table.insert(main, ui.node("skeleton", { key = "view", shape = "rows", rows = 6 }))
 		end
+		local attention: { { addr: string, name: string?, status: string } } = {}
+		local terms_for_summary: { Term } = state.terms or {}
+		for _, want in { "error", "blocked" } do
+			for _, t in terms_for_summary do
+				if status_of(t) == want then
+					table.insert(attention, { addr = t.address, name = t.name, status = want })
+					if #attention == 5 then break end
+				end
+			end
+			if #attention == 5 then break end
+		end
 		return {
 			main = ui.node("col", { role = "herd.console", herd_requests = state.requests,
 				herd_scope = state.run or "", herd_scopes = state.scopes, herd_generation = state.scope_epoch,
@@ -2389,7 +3213,8 @@ tern.block.define("herd", {
 				herd_viewer_owner = state.viewer_owner or "",
 				herd_activity = state.activity, herd_unread = state.unread,
 				herd_summary = { working = c.working, blocked = c.blocked,
-					errors = c.errors, unread = state.unread, run = state.run or "" } }, {
+					errors = c.errors, unread = state.unread, run = state.run or "",
+					attention = if #attention > 0 then attention else nil } }, {
 				ui.node("col", { key = "page", role = "herd.page", gap = "lg" }, main),
 			}),
 			dock = if state.terms or state.notice or state.inbox then dock_view(state, compact) else nil,
@@ -2397,6 +3222,42 @@ tern.block.define("herd", {
 	end,
 
 	key = function(state: State, key: Key, cx: BlockCx): boolean?
+		if state.searching then
+			if key.name == "escape" then
+				state.search = ""
+				state.searching = false
+				rebuild(state)
+				return true
+			elseif key.name == "enter" then
+				state.searching = false
+				return true
+			elseif key.name == "backspace" then
+				if #state.search > 0 then
+					local last_start = utf8.offset(state.search, -1)
+					state.search = if last_start then string.sub(state.search, 1, last_start - 1) else ""
+					rebuild(state)
+				end
+				return true
+			elseif key.ctrl and (key.name == "u" or key.text == "u") then
+				state.search = ""
+				rebuild(state)
+				return true
+			elseif key.ctrl or key.alt or key.meta then
+				return false
+			elseif key.name == "paste" and type(key.text) == "string" then
+				local cleaned = string.gsub(key.text, "%c", "")
+				if cleaned ~= "" then
+					state.search = clip_utf8_plain(state.search .. cleaned, SEARCH_MAX_CHARS)
+					rebuild(state)
+				end
+				return true
+			elseif type(key.text) == "string" and #key.text > 0 and not string.find(key.text, "%c") then
+				state.search = clip_utf8_plain(state.search .. key.text, SEARCH_MAX_CHARS)
+				rebuild(state)
+				return true
+			end
+			return false
+		end
 		if key.ctrl or key.alt or key.meta then
 			return false
 		end
@@ -2408,6 +3269,36 @@ tern.block.define("herd", {
 		local i = state.index
 		if k == "v" then
 			on_action(state, cx, "activity")
+		elseif k == "/" then
+			state.searching = true
+		elseif k == "S" then
+			cycle_sort(state)
+		elseif key.name == "space" or key.name == "left" or key.name == "right" then
+			if state.sort ~= "tree" then
+				return false
+			end
+			if key.name == "space" then
+				toggle_collapse(state)
+			elseif key.name == "left" then
+				local row = selected_row(state)
+				if row and row.has_children and not row.collapsed then
+					state.collapsed[row.term.address] = true
+					rebuild(state)
+				else
+					jump_to_parent(state)
+				end
+			else
+				local row = selected_row(state)
+				if row and row.has_children and row.collapsed then
+					state.collapsed[row.term.address] = nil
+					rebuild(state)
+				elseif row and row.has_children then
+					local next_row = state.rows[state.index + 1]
+					if next_row and next_row.term.parent == row.term.address then
+						move(state, state.index + 1)
+					end
+				end
+			end
 		elseif key.name == "tab" then
 			cycle_filter(state, if key.shift then -1 else 1)
 		elseif k == "1" or k == "2" or k == "3" or k == "4" then
@@ -2438,10 +3329,33 @@ tern.block.define("herd", {
 			ask_window(state, "park")
 		elseif k == "l" then
 			read_logs(state)
+		elseif k == "t" then
+			toggle_log_tail(state)
 		elseif k == "s" then
 			ask_window(state, "send")
+		elseif k == "e" then
+			ask_window(state, "keys")
 		elseif k == "x" then
 			ask_window(state, "interrupt")
+		elseif k == "K" then
+			ask_window(state, "kill")
+		elseif k == "R" then
+			local t = selected(state)
+			if t and t.state ~= "live" then
+				on_action(state, cx, "rm")
+			elseif #finished_terms(state) > 0 then
+				ask_window(state, "prune_finished")
+			else
+				set_notice(state, "No finished terminals to remove.", "muted")
+			end
+		elseif k == "L" then
+			ask_window(state, "label")
+		elseif k == "c" then
+			on_action(state, cx, "copy_address")
+		elseif k == "C" then
+			on_action(state, cx, "copy_cwd")
+		elseif k == "P" then
+			jump_to_parent(state)
 		elseif k == "w" then
 			ask_window(state, "worktree")
 		elseif k == "f" then
@@ -2452,6 +3366,8 @@ tern.block.define("herd", {
 			toggle_mute(state)
 		elseif k == "n" then
 			on_action(state, cx, "start_agent")
+		elseif k == "N" then
+			on_action(state, cx, "start_agent_here")
 		elseif k == "u" then
 			ask_window(state, "scope")
 		elseif k == "r" then
@@ -2465,7 +3381,11 @@ tern.block.define("herd", {
 					state.inbox = false
 				end
 			elseif state.logs then
+				stop_log_tail(state)
 				state.logs = nil
+			elseif state.search ~= "" then
+				state.search = ""
+				rebuild(state)
 			elseif state.subtree then
 				state.subtree = nil
 				rebuild(state)
@@ -2480,6 +3400,15 @@ tern.block.define("herd", {
 
 	event = function(state: State, ev: UiEvent, cx: BlockCx)
 		if ev.ev == "action" and type(ev.act) == "string" then
+			if type(ev.item) == "string" and ev.item ~= "" then
+				local mapped = ROW_MENU_ACTIONS[ev.act]
+				if mapped and state.by_addr[ev.item] then
+					select_address(state, ev.item)
+					on_action(state, cx, mapped, nil)
+					cx:render()
+					return
+				end
+			end
 			local name, value = string.match(ev.act, "^([%w_]+)=(.*)$")
 			if name then
 				on_action(state, cx, name, value)
@@ -2491,14 +3420,8 @@ tern.block.define("herd", {
 				set_filter(state, ev.item)
 			end
 		elseif (ev.ev == "select" or ev.ev == "activate") and type(ev.item) == "string" then
-			for i, r in state.rows do
-				if r.term.address == ev.item then
-					move(state, i)
-					if ev.ev == "activate" then
-						ask_window(state, "watch")
-					end
-					break
-				end
+			if select_address(state, ev.item) and ev.ev == "activate" then
+				ask_window(state, "watch")
 			end
 		end
 		cx:render()
@@ -2510,8 +3433,169 @@ tern.block.define("herd", {
 			cursor = state.cursor,
 			filter = state.filter,
 			subtree = state.subtree,
+			sort = state.sort,
+			log_lines = state.log_lines,
 			finished = state.finished,
 			muted = state.muted,
 		}
 	end,
 })
+
+local WIDGET_URGENCY: { [string]: number } = {
+	error = 1,
+	blocked = 2,
+	working = 3,
+	running = 4,
+	idle = 5,
+	done = 6,
+	finished = 7,
+}
+
+local function pick_widget_console(): State?
+	local best: State? = nil
+	local best_score = -1
+	for _, st in running do
+		local c = tree.counts(st.terms)
+		local score = if c.errors > 0 then 4
+			elseif c.blocked > 0 then 3
+			elseif c.working > 0 then 2
+			elseif st.unread > 0 then 1
+			else 0
+		if best == nil or score > best_score or (score == best_score and st.cx.pane < (best :: State).cx.pane) then
+			best = st
+			best_score = score
+		end
+	end
+	return best
+end
+
+local function widget_rows_for(console: State): { WidgetCardRow }
+	local terms: { Term } = table.clone(console.terms or {})
+	table.sort(terms, function(a: Term, b: Term): boolean
+		local ra = WIDGET_URGENCY[status_of(a)] or 8
+		local rb = WIDGET_URGENCY[status_of(b)] or 8
+		if ra ~= rb then return ra < rb end
+		return a.address < b.address
+	end)
+	local rows: { WidgetCardRow } = {}
+	for _, t in terms do
+		local s = status_of(t)
+		local detail = console.details[t.address]
+		local info = if detail then detail.info else nil
+		local msg = if info and info.status_msg then clean_inline(info.status_msg, 120) else nil
+		local desc = s
+		if msg and msg ~= "" then
+			desc ..= " · " .. msg
+		elseif t.cwd ~= "" then
+			desc ..= " · " .. short_leaf(t.cwd)
+		end
+		local tone = if s == "error" then "error"
+			elseif s == "blocked" then "warn"
+			elseif s == "working" then "accent"
+			elseif s == "done" then "ok"
+			else "muted"
+		local actions: { WidgetCardButton } = { { id = "watch", label = "Watch" } }
+		if s == "blocked" or s == "error" or s == "working" then
+			table.insert(actions, { id = "interrupt", label = "Stop" })
+		end
+		local row_id = string.sub(t.address, 1, 64)
+		if row_id ~= "" then
+			table.insert(rows, {
+				id = row_id,
+				label = clip_utf8_plain(short_of(t), 64),
+				text = clip_utf8_plain(desc, 180),
+				tone = tone,
+				actions = actions,
+			})
+		end
+		if #rows == WIDGET_CARD_MAX then break end
+	end
+	return rows
+end
+
+local function build_widget_view(): (WidgetView?, string)
+	local console = pick_widget_console()
+	if console == nil then
+		return nil, "none"
+	end
+	local c = tree.counts(console.terms)
+	local parts: { string } = {}
+	if c.working > 0 then table.insert(parts, c.working .. " working") end
+	if c.blocked > 0 then table.insert(parts, c.blocked .. " blocked") end
+	if c.errors > 0 then table.insert(parts, c.errors .. " error") end
+	if console.unread > 0 then table.insert(parts, console.unread .. " unread") end
+	local body = if #parts > 0 then table.concat(parts, " · ")
+		elseif c.all > 0 then c.all .. " idle"
+		else "0 terminals"
+	local text = (if console.run then "[" .. console.run .. "] " else "") .. body
+	local tone = if c.errors > 0 then "error"
+		elseif c.blocked > 0 then "warn"
+		elseif c.working > 0 then "accent"
+		else "muted"
+	local value = if c.all > 0 then math.clamp((c.working + c.blocked + c.errors) / c.all, 0, 1) else 0
+	local card = widget_rows_for(console)
+	local fp_parts: { string } = { text, tone, tostring(math.floor(value * 100)), tostring(#widget_series) }
+	for _, row in card do
+		table.insert(fp_parts, (row.id or "") .. ":" .. row.text .. ":" .. (row.tone or ""))
+	end
+	local view: WidgetView = {
+		text = text,
+		tone = tone,
+		command = common.OPEN_ACTION,
+		value = value,
+		series = if #widget_series > 0 then table.clone(widget_series) else nil,
+		card = if #card > 0 then card else nil,
+	}
+	return view, table.concat(fp_parts, "|")
+end
+
+sync_widget = function()
+	local _, fp = build_widget_view()
+	if fp ~= last_widget_fp then
+		last_widget_fp = fp
+		if tern.chrome and tern.chrome.refresh then
+			pcall(tern.chrome.refresh)
+		end
+	end
+end
+
+if tern.chrome and tern.chrome.widget then
+	tern.chrome.widget("herd", {
+		name = "Herd",
+		description = "Live herdr-core agent status, attention queue, and quick actions.",
+		icon = "users",
+		styles = { "text", "ring", "bar", "graph" } :: { WidgetStyle },
+		render = function(_pane: StatusPaneInfo?): WidgetView?
+			local view = build_widget_view()
+			return view
+		end,
+	})
+end
+
+tern.on("widget_action", function(ev: WidgetActionEvent)
+	if ev.widget ~= "herd" or (ev.act ~= "watch" and ev.act ~= "interrupt") then
+		return
+	end
+	for _, st in running do
+		if alive(st) then
+			local target_addr: string? = if st.by_addr[ev.row] then ev.row else nil
+			if target_addr == nil then
+				for addr in st.by_addr do
+					if string.sub(addr, 1, 64) == ev.row then
+						target_addr = addr
+						break
+					end
+				end
+			end
+			if target_addr then
+				local addr = target_addr :: string
+				if not select_address(st, addr) then
+					set_cursor(st, addr, st.index)
+				end
+				ask_window(st, ev.act)
+				st.cx:render()
+				return
+			end
+		end
+	end
+end)

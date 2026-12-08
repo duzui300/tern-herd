@@ -30,6 +30,13 @@ M.AGENTS = {
 
 export type SortMode = "tree" | "urgency" | "turns" | "name"
 
+M.SORT_LABELS = {
+	tree = "Tree",
+	urgency = "Urgency",
+	turns = "Turns",
+	name = "Name",
+} :: { [string]: string }
+
 export type TemplateOption = {
 	name: string,
 	command: string?,
@@ -196,6 +203,7 @@ export type WindowRequest = {
 	templates: { TemplateOption }?,
 	labels: { [string]: string }?,
 	summary_text: string?,
+	count: number?,
 }
 
 function M.is_windows_path(path: string): boolean

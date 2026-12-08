@@ -165,6 +165,113 @@ tern.command({
 	end,
 })
 
+local function refocus(cx: WindowCx?, fallback: WindowCx, block: number)
+	local fcx = cx or fallback
+	pcall(function() fcx.layout:focus(block) end)
+end
+
+local function split_argv(input: string): { string }
+	local out: { string } = {}
+	local cur = ""
+	local quote: string? = nil
+	local has_token = false
+	local i = 1
+	local len = #input
+	while i <= len do
+		local ch = string.sub(input, i, i)
+		if quote ~= nil then
+			if ch == quote then
+				quote = nil
+			elseif ch == "\\" and quote == '"' and i < len then
+				i += 1
+				cur ..= string.sub(input, i, i)
+			else
+				cur ..= ch
+			end
+		elseif ch == '"' or ch == "'" then
+			quote = ch
+			has_token = true
+		elseif string.match(ch, "%s") then
+			if has_token or #cur > 0 then
+				table.insert(out, cur)
+				cur = ""
+				has_token = false
+			end
+		else
+			cur ..= ch
+			has_token = true
+		end
+		i += 1
+	end
+	if has_token or #cur > 0 then
+		table.insert(out, cur)
+	end
+	return out
+end
+
+local function tile_watchers(cx: WindowCx)
+	local herd = find_herd(cx)
+	if herd == nil then
+		cx:toast("info", "No Herd console open in this session", nil)
+		return
+	end
+	local panes, why = viewers.list_session(cx, herd.pane, "read")
+	if why then
+		cx:toast("error", "Could not list Herd Watch viewers", why)
+		return
+	end
+	if panes == nil or #panes == 0 then
+		cx:toast("info", "No open Herd Watch viewers to tile", "Open Watch on one or more terminals first.")
+		return
+	end
+	if #panes == 1 then
+		local only = panes[1]
+		local info = cx.session:pane(only)
+		if info and info.parked then
+			cx.layout:unpark(only)
+		end
+		cx.layout:focus(only)
+		cx:toast("info", "Focused the only open Herd Watch viewer", nil)
+		return
+	end
+	local blocks: { number | string } = {}
+	for _, id in panes do
+		table.insert(blocks, id)
+	end
+	local arranged, err = cx.layout:arrange({
+		tabs = { { name = "Herd Watch", color = "blue", blocks = blocks, split = "grid" } },
+		rest = "keep",
+	})
+	if arranged == nil then
+		cx:toast("error", "Could not tile Herd Watch viewers", err)
+	else
+		cx:toast("success", "Tiled " .. #panes .. " Herd Watch viewers", nil)
+	end
+end
+
+tern.command({
+	id = "tile_watchers",
+	title = "Tile Herd Watch viewers",
+	icon = "users",
+	run = tile_watchers,
+})
+
+if tern.files and tern.files.button then
+	tern.files.button({
+		id = "start_agent",
+		title = "Start Herd agent in this folder",
+		icon = "users",
+		run = function(files: FilesInfo, cx: WindowCx)
+			local root = files.root
+			if root == nil or root == "" or not common.is_absolute(root) then
+				cx:toast("info", "No folder is open in the Files pane", nil)
+				return
+			end
+			open_herd(cx, "herd_start_in_dir=" .. tern.json.encode({ cwd = root }))
+		end,
+	})
+end
+
 tern.command({
 	id = "next_needs", title = "Next Herd terminal that needs you", icon = "users",
 	run = function(cx: WindowCx) open_herd(cx, "herd_next=1") end,
@@ -209,10 +316,22 @@ local function choose_scope(cx: WindowCx, block: number, request: common.WindowR
 		end)
 end
 
--- The console asks for an agent menu; the chosen id goes back to the host as
--- herd_start, which starts it with hc and opens the attach pane.
+-- The console asks for an agent menu; the chosen id, template, shell, or custom
+-- command goes back to the host as herd_start, which starts it with hc and attaches.
 local function pick_agent(cx: WindowCx, block: number, request: common.WindowRequest)
 	local items: { PickItem } = {}
+	local templates = request.templates
+	if templates and #templates > 0 then
+		for _, tpl in templates do
+			table.insert(items, {
+				label = tpl.name,
+				detail = tpl.detail or tpl.command or "hc template",
+				icon = "terminal",
+				group = "Templates",
+				template = tpl.name,
+			})
+		end
+	end
 	local agents = request.agents
 	if agents then
 		for _, option in agents do
@@ -220,18 +339,55 @@ local function pick_agent(cx: WindowCx, block: number, request: common.WindowReq
 				label = option.label,
 				detail = option.detail,
 				icon = option.icon,
+				group = "Agents",
 				id = option.id,
 			})
 		end
 	end
-	if #items == 0 then
-		cx:toast("error", "No agent CLI to start", "Install one, or start it in a terminal of its own.")
-		return
-	end
-	cx:pick({ items = items, placeholder = "Start agent", icon = "users", action = "start" })
+	table.insert(items, {
+		label = "Shell",
+		detail = "Interactive login shell in hc",
+		icon = "terminal",
+		group = "Other",
+		shell = true,
+	})
+	table.insert(items, {
+		label = "Custom command…",
+		detail = "Run an argv command in hc",
+		icon = "code",
+		group = "Other",
+		custom = true,
+	})
+	local target_cwd = request.cwd
+	local placeholder = if target_cwd and target_cwd ~= ""
+		then "Start in " .. common.leaf(target_cwd)
+		else "Start agent"
+	cx:pick({ items = items, placeholder = placeholder, icon = "users", action = "start" })
 		:next(function(choice: PickItem?, _err: string?, wcx: WindowCx?)
-			if choice and wcx and type(choice.id) == "string" then
-				wcx.session:event(block, { ev = "action", id = "main", act = "herd_start=" .. tern.json.encode({ id = choice.id }) })
+			if not choice or not wcx then
+				refocus(wcx, cx, block)
+				return
+			end
+			if type(choice.template) == "string" then
+				wcx.session:event(block, { ev = "action", id = "main", act = "herd_start=" .. tern.json.encode({ template = choice.template, cwd = target_cwd }) })
+			elseif type(choice.id) == "string" then
+				wcx.session:event(block, { ev = "action", id = "main", act = "herd_start=" .. tern.json.encode({ id = choice.id, cwd = target_cwd }) })
+			elseif choice.shell == true then
+				wcx.session:event(block, { ev = "action", id = "main", act = "herd_start=" .. tern.json.encode({ shell = true, cwd = target_cwd }) })
+			elseif choice.custom == true then
+				wcx:prompt({ placeholder = "Command (e.g. python -m http.server)", icon = "code", action = "start" })
+					:next(function(value: string?, _why: string?, current: WindowCx?)
+						if value and current then
+							local argv = split_argv(value)
+							if #argv > 0 then
+								current.session:event(block, { ev = "action", id = "main", act = "herd_start=" .. tern.json.encode({ command = argv, cwd = target_cwd }) })
+								return
+							end
+						end
+						refocus(current, wcx, block)
+					end)
+			else
+				refocus(wcx, cx, block)
 			end
 		end)
 end
@@ -280,7 +436,11 @@ local function create_viewer(cx: WindowCx, beside: number, address: string, mode
 	end
 	if mode == "read" and agent then
 		local info = cx.session:pane(pane)
-		if info and info.tab then cx.layout:name_tab(info.tab, "Watch " .. address) end
+		if info and info.tab then
+			local tab_id = info.tab :: number
+			cx.layout:name_tab(tab_id, "Watch " .. address)
+			pcall(function() cx.layout:color_tab(tab_id, "blue") end)
+		end
 	end
 	local recorded, why = viewers.record(cx, beside, binary, address, mode, pane)
 	if not recorded then cx:toast("error", "Viewer opened but could not be remembered", why) end
@@ -430,9 +590,140 @@ local function ask_interrupt(cx: WindowCx, block: number, address: string, label
 			local wcx: WindowCx = cx2
 			wcx.session:event(block, { ev = "action", id = "main", act = "herd_interrupt=" .. tern.json.encode({ address = address, generation = generation }) })
 		end
-		local fcx = cx2 or cx
-		pcall(function() fcx.layout:focus(block) end)
+		refocus(cx2, cx, block)
 	end)
+end
+
+local function ask_keys(cx: WindowCx, block: number, address: string, label: string, generation: number?)
+	local items: { PickItem } = {
+		{ label = "Enter", detail = "Send Return key", icon = "terminal", keys = { "enter" } },
+		{ label = "y + Enter", detail = "Confirm yes", icon = "terminal", keys = { "y", "enter" } },
+		{ label = "n + Enter", detail = "Decline no", icon = "terminal", keys = { "n", "enter" } },
+		{ label = "Esc", detail = "Send Escape", icon = "terminal", keys = { "escape" } },
+		{ label = "Tab", detail = "Send Tab", icon = "terminal", keys = { "tab" } },
+		{ label = "Ctrl+C", detail = "Send Ctrl+C key", icon = "stop", keys = { "ctrl+c" } },
+		{ label = "Custom keys…", detail = "Space-separated hc keys tokens (e.g. ctrl+d or up enter)", icon = "terminal", custom = true },
+	}
+	cx:pick({ items = items, placeholder = "Send keys to " .. label, icon = "terminal", action = "send" })
+		:next(function(choice: PickItem?, _err: string?, wcx: WindowCx?)
+			if not choice or not wcx then
+				refocus(wcx, cx, block)
+				return
+			end
+			if choice.custom == true then
+				wcx:prompt({ placeholder = "Keys (space-separated, e.g. ctrl+d or y enter)", icon = "terminal", action = "send" })
+					:next(function(value: string?, _why: string?, current: WindowCx?)
+						if value and current then
+							local tokens: { string } = {}
+							for token in string.gmatch(value, "%S+") do
+								table.insert(tokens, token)
+							end
+							if #tokens > 0 then
+								current.session:event(block, { ev = "action", id = "main", act = "herd_keys=" .. tern.json.encode({
+									address = address, keys = tokens, generation = generation,
+								}) })
+							end
+						end
+						refocus(current, wcx, block)
+					end)
+				return
+			end
+			if type(choice.keys) == "table" then
+				wcx.session:event(block, { ev = "action", id = "main", act = "herd_keys=" .. tern.json.encode({
+					address = address, keys = choice.keys, generation = generation,
+				}) })
+			end
+			refocus(wcx, cx, block)
+		end)
+end
+
+local function ask_kill(cx: WindowCx, block: number, address: string, label: string, generation: number?)
+	cx:pick({
+		items = {
+			{ label = "Kill " .. label, detail = "Terminates " .. address .. " via hc kill.", icon = "stop", go = true },
+			{ label = "Cancel", icon = "x", go = false },
+		},
+		placeholder = "Kill " .. label .. "?",
+		icon = "stop",
+		action = "choose",
+	}):next(function(choice: PickItem?, _err: string?, cx2: WindowCx?)
+		if choice and choice.go == true and cx2 then
+			local wcx: WindowCx = cx2
+			wcx.session:event(block, { ev = "action", id = "main", act = "herd_kill=" .. tern.json.encode({
+				address = address, generation = generation,
+			}) })
+		end
+		refocus(cx2, cx, block)
+	end)
+end
+
+local function ask_prune_finished(cx: WindowCx, block: number, request: common.WindowRequest)
+	local count = request.count or 0
+	local noun = if count == 1 then "1 finished terminal" else count .. " finished terminals"
+	cx:pick({
+		items = {
+			{ label = "Prune " .. noun, detail = "Removes finished records via hc rm.", icon = "x", go = true },
+			{ label = "Cancel", icon = "x", go = false },
+		},
+		placeholder = "Prune " .. noun .. "?",
+		icon = "x",
+		action = "choose",
+	}):next(function(choice: PickItem?, _err: string?, cx2: WindowCx?)
+		if choice and choice.go == true and cx2 then
+			local wcx: WindowCx = cx2
+			wcx.session:event(block, { ev = "action", id = "main", act = "herd_prune_finished=" .. tern.json.encode({
+				count = count, generation = request.generation,
+			}) })
+		end
+		refocus(cx2, cx, block)
+	end)
+end
+
+local function ask_label(cx: WindowCx, block: number, request: common.WindowRequest)
+	local preset: { string } = {}
+	if type(request.labels) == "table" then
+		local keys: { string } = {}
+		for k in request.labels do
+			table.insert(keys, k)
+		end
+		table.sort(keys)
+		for _, k in keys do
+			table.insert(preset, k .. "=" .. request.labels[k])
+		end
+	end
+	cx:prompt({
+		value = if #preset > 0 then table.concat(preset, " ") else nil,
+		placeholder = "Labels for " .. request.label .. " (k=v pairs; k= removes)",
+		icon = "funnel",
+		action = "apply",
+	}):next(function(value: string?, _why: string?, wcx: WindowCx?)
+		if value and wcx then
+			local pairs_list: { string } = {}
+			for pair in string.gmatch(value, "%S+") do
+				table.insert(pairs_list, pair)
+			end
+			if #pairs_list > 0 then
+				wcx.session:event(block, { ev = "action", id = "main", act = "herd_label=" .. tern.json.encode({
+					address = request.address, pairs = pairs_list, generation = request.generation,
+				}) })
+			end
+		end
+		refocus(wcx, cx, block)
+	end)
+end
+
+local function ask_carly_help(cx: WindowCx, request: common.WindowRequest)
+	local text = request.summary_text
+	if type(text) ~= "string" or text == "" then
+		cx:toast("error", "Could not ask Carly", "No terminal summary was provided.")
+		return
+	end
+	local ok, err = pcall(function()
+		cx:ask_carly(text)
+	end)
+	if not ok then
+		cx:toast("error", "Could not ask Carly", tostring(err))
+	end
 end
 
 -- Opens a git block on a terminal's working directory (a worktree). The
@@ -570,8 +861,18 @@ local function dispatch(cx: WindowCx, pane: number, request: common.WindowReques
 		create_viewer(cx, pane, address, "write", request.hc, request.agent)
 	elseif verb == "send" then
 		ask_send(cx, pane, address, name, request.generation)
+	elseif verb == "keys" then
+		ask_keys(cx, pane, address, name, request.generation)
 	elseif verb == "interrupt" then
 		ask_interrupt(cx, pane, address, name, request.generation)
+	elseif verb == "kill" then
+		ask_kill(cx, pane, address, name, request.generation)
+	elseif verb == "prune_finished" then
+		ask_prune_finished(cx, pane, request)
+	elseif verb == "label" then
+		ask_label(cx, pane, request)
+	elseif verb == "ask_carly" then
+		ask_carly_help(cx, request)
 	elseif verb == "worktree" then
 		open_worktree(cx, address, name)
 	elseif verb == "scope" then
@@ -716,20 +1017,56 @@ tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
 	wake_requests(ev, cx)
 end)
 tern.on("tab_closed", wake_requests)
+tern.on("float_moved", wake_requests)
 tern.on("session_ended", wake_requests)
 request_timer = tern.timer(0, poll_requests)
 
 -- Status segment: the chosen console's scoped root summary, cached on a
 -- timer so the formatter stays pure and fast even with only unread activity.
-type Summary = { working: number, blocked: number, errors: number, unread: number, run: string }
+type AttentionEntry = { addr: string, name: string?, status: string }
+type Summary = {
+	working: number,
+	blocked: number,
+	errors: number,
+	unread: number,
+	run: string,
+	attention: { AttentionEntry }?,
+}
 local summary: Summary? = nil
+
+local function same_attention(a: { AttentionEntry }?, b: { AttentionEntry }?): boolean
+	if a == nil or b == nil then return a == b end
+	if #a ~= #b then return false end
+	for i = 1, #a do
+		if a[i].addr ~= b[i].addr or a[i].name ~= b[i].name or a[i].status ~= b[i].status then
+			return false
+		end
+	end
+	return true
+end
 
 local function same(a: Summary?, b: Summary?): boolean
 	if a == nil or b == nil then
 		return a == b
 	end
 	return a.working == b.working and a.blocked == b.blocked and a.errors == b.errors
-		and a.unread == b.unread and a.run == b.run
+		and a.unread == b.unread and a.run == b.run and same_attention(a.attention, b.attention)
+end
+
+local function parse_attention(raw: any): { AttentionEntry }?
+	if type(raw) ~= "table" then return nil end
+	local out: { AttentionEntry } = {}
+	for _, item in raw do
+		if type(item) == "table" and type(item.addr) == "string" and type(item.status) == "string" then
+			table.insert(out, {
+				addr = item.addr,
+				name = if type(item.name) == "string" and item.name ~= "" then item.name else nil,
+				status = item.status,
+			})
+			if #out == 5 then break end
+		end
+	end
+	return if #out > 0 then out else nil
 end
 
 local function tick(cx: WindowCx?)
@@ -740,8 +1077,14 @@ local function tick(cx: WindowCx?)
 		local root = if type(surface) == "table" then surface.main else nil
 		local s = if root and root.p then root.p.herd_summary else nil
 		if type(s) == "table" and type(s.working) == "number" then
-			local n: Summary = { working = s.working, blocked = tonumber(s.blocked) or 0,
-				errors = tonumber(s.errors) or 0, unread = tonumber(s.unread) or 0, run = s.run or "" }
+			local n: Summary = {
+				working = s.working,
+				blocked = tonumber(s.blocked) or 0,
+				errors = tonumber(s.errors) or 0,
+				unread = tonumber(s.unread) or 0,
+				run = if type(s.run) == "string" then s.run else "",
+				attention = parse_attention(s.attention),
+			}
 			if n.working + n.blocked + n.errors + n.unread > 0 then
 				next = n
 			end
@@ -774,3 +1117,61 @@ tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
 	local tone = if s.errors > 0 then "error" elseif s.blocked > 0 then "warning" elseif s.working > 0 then "accent" else "muted"
 	return { { text = text, icon = "users", tone = tone, command = ACTION } }
 end)
+
+if tern.carly then
+	tern.carly.context(function(_cx: WindowCx): string?
+		local s = summary
+		if s == nil or (s.working + s.blocked + s.errors + s.unread == 0) then
+			return nil
+		end
+		local parts: { string } = {}
+		if s.working > 0 then table.insert(parts, s.working .. " working") end
+		if s.blocked > 0 then table.insert(parts, s.blocked .. " blocked") end
+		if s.errors > 0 then table.insert(parts, s.errors .. " error") end
+		if s.unread > 0 then table.insert(parts, s.unread .. " unread") end
+		local text = "Herd" .. (if s.run ~= "" then " [" .. s.run .. "]" else "") .. ": " .. table.concat(parts, ", ") .. "."
+		if s.attention and #s.attention > 0 then
+			local named: { string } = {}
+			for i = 1, math.min(3, #s.attention) do
+				local item = s.attention[i]
+				table.insert(named, (item.name or item.addr) .. " (" .. item.status .. ")")
+			end
+			text ..= " Attention: " .. table.concat(named, ", ") .. "."
+		end
+		if #text > 350 then
+			text = string.sub(text, 1, 347) .. "..."
+		end
+		return text
+	end)
+
+	tern.carly.export("summary", {
+		sig = "() -> Summary?",
+		doc = "Return the active Herd console's live terminal status counts and attention list.",
+	}, function(_cx: WindowCx, _call: ExportCall): Summary?
+		local s = summary
+		if s == nil then return nil end
+		local att: { AttentionEntry }? = nil
+		if s.attention then
+			local copy: { AttentionEntry } = {}
+			for _, item in s.attention do
+				table.insert(copy, { addr = item.addr, name = item.name, status = item.status })
+			end
+			att = copy
+		end
+		return {
+			working = s.working,
+			blocked = s.blocked,
+			errors = s.errors,
+			unread = s.unread,
+			run = s.run,
+			attention = att,
+		}
+	end)
+
+	tern.carly.export("open", {
+		sig = "() -> number?",
+		doc = "Open or focus the Herd console pane in the current Tern session.",
+	}, function(cx: WindowCx, _call: ExportCall): number?
+		return open_herd(cx)
+	end)
+end

@@ -431,6 +431,10 @@ function M.label_args(addr: string, pairs: { string }): { string }
 	return args
 end
 
+function M.templates_args(): { string }
+	return { "templates", "--json" }
+end
+
 function M.run_agent_args(opts: { name: string, cwd: string?, run: string?, command: { string } }): { string }
 	local args: { string } = { "run", "--bg", "--json", "--name", opts.name }
 	if opts.cwd and opts.cwd ~= "" and common.is_absolute(opts.cwd) then

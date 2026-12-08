@@ -308,4 +308,37 @@ function M.forget(cx: WindowCx, pane: number): (number?, string?)
 	return removed, nil
 end
 
+function M.list_session(cx: WindowCx, source: number, mode: Mode?): ({ number }?, string?)
+	if not valid_id(source) or (mode ~= nil and mode ~= "read" and mode ~= "write") then
+		return nil, "Invalid viewer source or mode"
+	end
+	local key, key_error = window_key(cx)
+	if not key then return nil, key_error end
+	local view = inspect(cx)
+	local host, session, why = ownership(view, source)
+	if host == nil or session == nil then return nil, why end
+	local entries, dirty, load_error = load()
+	if not entries then return nil, load_error end
+	dirty = prune_entries(entries, key, view) > 0 or dirty
+	local out: { number } = {}
+	local seen: { [number]: boolean } = {}
+	for _, entry in entries do
+		if entry.window_key == key and entry.host == host and entry.session == session
+			and (mode == nil or entry.mode == mode) and not seen[entry.pane] then
+			local pane = view.panes[entry.pane]
+			local pane_session = if pane and pane.tab then view.tabs[pane.tab] else nil
+			if pane and live_viewer(pane) and view.hosts[entry.pane] == host
+				and (pane_session == session or (pane.parked and pane_session == nil)) then
+				seen[entry.pane] = true
+				table.insert(out, entry.pane)
+			end
+		end
+	end
+	if dirty then
+		local save_error = save(entries)
+		if save_error then return nil, save_error end
+	end
+	return out, nil
+end
+
 return M
