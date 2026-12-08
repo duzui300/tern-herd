@@ -30,12 +30,11 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CACHE=${TYPECHECK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tern-herd-typecheck}
 
 LUAU_LSP_VERSION=1.70.1
-LUAU_LSP_URL=https://github.com/JohnnyMorganz/luau-lsp/releases/download/$LUAU_LSP_VERSION/luau-lsp-linux-x86_64.zip
-LUAU_LSP_SHA256=1a2ea1ae4f98f8946cefd970a4b54853e11ab4775e6932faa7f60cf920346567
+LUAU_LSP_BASE=https://github.com/JohnnyMorganz/luau-lsp/releases/download/$LUAU_LSP_VERSION
 
-TERN_DEFS_COMMIT=0479f7048274aedc9f3496ca60675b754953e5a4
+TERN_DEFS_COMMIT=ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab
 TERN_DEFS_URL=https://raw.githubusercontent.com/stencil-hq/tern-sdk/$TERN_DEFS_COMMIT/plugins/tern.d.luau
-TERN_DEFS_SHA256=50ac8b5dcc41f6e853730d05db5525566992d765e5d3a249ce5e0a5ec4f7749e
+TERN_DEFS_SHA256=3727f54eed543104a097fd237966803ed24e87a4005980f82dc2205337f44baf
 
 DEFS=""
 while [ $# -gt 0 ]; do
@@ -85,23 +84,49 @@ fetch() {
   echo "typecheck: downloaded $label $have"
 }
 
+LUAU_LSP_BIN=luau-lsp
+IS_WINDOWS=0
 case "$(uname -s)/$(uname -m)" in
-  Linux/x86_64 | Linux/amd64) ;;
+  Linux/x86_64 | Linux/amd64)
+    LUAU_LSP_ASSET=luau-lsp-linux-x86_64.zip
+    LUAU_LSP_SHA256=1a2ea1ae4f98f8946cefd970a4b54853e11ab4775e6932faa7f60cf920346567
+    ;;
+  Linux/aarch64 | Linux/arm64)
+    LUAU_LSP_ASSET=luau-lsp-linux-arm64.zip
+    LUAU_LSP_SHA256=6062345b95124ca937b8c324b74bc3fddb1d6919ba133c58f8b17945ce1acbc2
+    ;;
+  Darwin/*)
+    LUAU_LSP_ASSET=luau-lsp-macos.zip
+    LUAU_LSP_SHA256=7d3936e8dec6dc77547abd061d2e950da392562a5f94858b880f23dba50d84cd
+    ;;
+  MINGW*/x86_64 | MSYS*/x86_64 | CYGWIN*/x86_64)
+    LUAU_LSP_ASSET=luau-lsp-win64.zip
+    LUAU_LSP_SHA256=64225b9738102a30de6ee09fb28e5a3827edc402ecf2a6364af570312468159f
+    LUAU_LSP_BIN=luau-lsp.exe
+    IS_WINDOWS=1
+    ;;
   *)
-    echo "typecheck: the pinned luau-lsp asset is linux x86_64 only; set --defs or run elsewhere" >&2
+    echo "typecheck: unsupported platform $(uname -s)/$(uname -m)" >&2
     exit 1
     ;;
 esac
+LUAU_LSP_URL=$LUAU_LSP_BASE/$LUAU_LSP_ASSET
 
 mkdir -p "$CACHE"
-ZIP=$CACHE/luau-lsp-$LUAU_LSP_VERSION.zip
+ZIP=$CACHE/$LUAU_LSP_ASSET
 LSP=$CACHE/luau-lsp-$LUAU_LSP_VERSION
-fetch "$LUAU_LSP_URL" "$ZIP" "$LUAU_LSP_SHA256" "luau-lsp $LUAU_LSP_VERSION"
-if [ ! -x "$LSP/luau-lsp" ]; then
+fetch "$LUAU_LSP_URL" "$ZIP" "$LUAU_LSP_SHA256" "luau-lsp $LUAU_LSP_VERSION ($LUAU_LSP_ASSET)"
+if [ ! -x "$LSP/$LUAU_LSP_BIN" ]; then
   rm -rf "$LSP" "$LSP.tmp"
   mkdir -p "$LSP.tmp"
-  unzip -q -o "$ZIP" -d "$LSP.tmp"
-  chmod +x "$LSP.tmp/luau-lsp"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "$ZIP" -d "$LSP.tmp"
+  else
+    ZIP_WIN=$(cygpath -w "$ZIP")
+    TMP_WIN=$(cygpath -w "$LSP.tmp")
+    powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '$ZIP_WIN' -DestinationPath '$TMP_WIN' -Force"
+  fi
+  chmod +x "$LSP/$LUAU_LSP_BIN" 2>/dev/null || chmod +x "$LSP.tmp/$LUAU_LSP_BIN" 2>/dev/null || true
   mv "$LSP.tmp" "$LSP"
   echo "typecheck: unpacked luau-lsp $LUAU_LSP_VERSION"
 fi
@@ -115,6 +140,11 @@ else
   fetch "$TERN_DEFS_URL" "$DEFS" "$TERN_DEFS_SHA256" "tern.d.luau@${TERN_DEFS_COMMIT:0:12}"
 fi
 
+DEFS_ARG=$DEFS
+if [ "$IS_WINDOWS" -eq 1 ] && command -v cygpath >/dev/null 2>&1; then
+  DEFS_ARG=$(cygpath -m "$DEFS")
+fi
+
 cd "$REPO"
 for f in plugins/herd/host.luau plugins/herd/window.luau plugins/herd/common.luau; do
   [ -f "$f" ] || { echo "typecheck: missing $f" >&2; exit 1; }
@@ -123,9 +153,9 @@ done
 # joins the gate without editing this script.
 mapfile -t FILES < <(printf '%s\n' plugins/herd/*.luau | LC_ALL=C sort)
 
-echo "typecheck: $("$LSP/luau-lsp" --version) analyze --platform=standard --definitions=@tern=$DEFS ${FILES[*]}"
+echo "typecheck: $("$LSP/$LUAU_LSP_BIN" --version) analyze --platform=standard --definitions=@tern=$DEFS_ARG ${FILES[*]}"
 status=0
-"$LSP/luau-lsp" analyze --platform=standard --definitions="@tern=$DEFS" "${FILES[@]}" || status=$?
+"$LSP/$LUAU_LSP_BIN" analyze --platform=standard --definitions="@tern=$DEFS_ARG" "${FILES[@]}" || status=$?
 if [ "$status" -ne 0 ]; then
   echo "typecheck: FAILED (luau-lsp exited $status)" >&2
 fi
