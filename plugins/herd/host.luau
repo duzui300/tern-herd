@@ -220,6 +220,9 @@ local function stop_log_tail(state: State)
 		state.log_tail_timer:cancel()
 		state.log_tail_timer = nil
 	end
+	if state.notice and state.notice.text == "Live-tailing logs every 1.5s." then
+		state.notice = nil
+	end
 end
 
 local function str(v: any): string?
@@ -1851,7 +1854,7 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 	if info and info.labels then
 		local label_keys: { string } = {}
 		for k in info.labels do
-			if k ~= "run" then
+			if k ~= "run" and k ~= "where" then
 				table.insert(label_keys, k)
 			end
 		end
