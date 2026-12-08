@@ -28,6 +28,64 @@ M.AGENTS = {
 	{ id = "hermes", label = "Hermes", command = "hermes", icon = "app-hermes", detail = "hermes" },
 } :: { AgentOption }
 
+export type SortMode = "tree" | "urgency" | "turns" | "name"
+
+export type TemplateOption = {
+	name: string,
+	command: string?,
+	detail: string?,
+}
+
+M.AGENT_ICONS = {
+	codex = "app-codex",
+	hermes = "app-hermes",
+	omp = "app-omp",
+	claude = "app-claude",
+	["claude-code"] = "app-claude",
+	pi = "pi-mark",
+	antigravity = "provider-google",
+	agy = "provider-google",
+	gemini = "sparkle",
+	opencode = "code",
+	python = "app-python",
+	python3 = "app-python",
+	node = "app-node",
+	bun = "app-bun",
+	deno = "app-deno",
+	docker = "app-docker",
+	vim = "app-vim",
+	nvim = "app-vim",
+	htop = "app-htop",
+	btop = "app-btop",
+	zsh = "terminal",
+	bash = "terminal",
+	sh = "terminal",
+	fish = "terminal",
+	powershell = "terminal",
+	pwsh = "terminal",
+	cmd = "terminal",
+} :: { [string]: string }
+
+M.AGENT_NAMES = {
+	claude = true,
+	codex = true,
+	hermes = true,
+	omp = true,
+	pi = true,
+	antigravity = true,
+	agy = true,
+	opencode = true,
+	gemini = true,
+	["claude-code"] = true,
+} :: { [string]: boolean }
+
+function M.agent_key(name: string): string
+	local key = string.gsub(string.lower(name), "\\", "/")
+	key = string.match(key, "([^/]+)$") or key
+	key = string.gsub(key, "%.exe$", "")
+	return key
+end
+
 -- Normalized hc list row, shared without per-observation projection copies.
 export type Term = {
 	address: string,
@@ -134,6 +192,10 @@ export type WindowRequest = {
 	selection: number?,
 	path: string?,
 	config: string?,
+	cwd: string?,
+	templates: { TemplateOption }?,
+	labels: { [string]: string }?,
+	summary_text: string?,
 }
 
 function M.is_windows_path(path: string): boolean
@@ -141,7 +203,29 @@ function M.is_windows_path(path: string): boolean
 end
 
 function M.is_absolute(path: string): boolean
-	return string.sub(path, 1, 1) == "/" or M.is_windows_path(path)
+	return string.sub(path, 1, 1) == "/"
+		or M.is_windows_path(path)
+		or string.match(path, "^\\\\[^\\]+\\[^\\]+") ~= nil
+end
+
+function M.utf8_truncate_middle(s: string, max_chars: number): string
+	if max_chars <= 0 then return "" end
+	local n = utf8.len(s)
+	if n == nil then
+		if #s <= max_chars then return s end
+		if max_chars == 1 then return "…" end
+		local head = (max_chars - 1) // 2
+		local tail = max_chars - 1 - head
+		return string.sub(s, 1, head) .. "…" .. (if tail > 0 then string.sub(s, #s - tail + 1) else "")
+	end
+	if n <= max_chars then return s end
+	if max_chars == 1 then return "…" end
+	local head = (max_chars - 1) // 2
+	local tail = max_chars - 1 - head
+	local head_end = if head > 0 then utf8.offset(s, head + 1) else 1
+	local tail_start = if tail > 0 then utf8.offset(s, n - tail + 1) else (#s + 1)
+	if head_end == nil or tail_start == nil then return s end
+	return string.sub(s, 1, head_end - 1) .. "…" .. string.sub(s, tail_start)
 end
 
 local function norm_slashes(path: string): string

@@ -1,33 +1,14 @@
 --!strict
 -- The `herd` block: herdr-core's terminals and agents (`hc ls --json --all`) as
--- one page: a head row, four run facts the tabs don't count (machines,
--- worktrees, turns, finished), filter tabs (All, Needs you, Working, Done),
--- the terminal tree at full width and the selected terminal's card beside it
--- (below it in a narrow pane), refreshed every two seconds.
---
--- Keys: ↑/↓ (or k/j) move, Home/End jump, 1–4 or Tab/⇧Tab pick a filter,
--- Enter (or o) focuses/opens a read-only Watch viewer; p floats, d docks,
--- z parks that viewer. a opens a separate writable Attach; l reads logs,
--- s sends a prompt, x interrupts, w opens its worktree in a git block, f focuses the
--- selected terminal's subtree, h shows finished terminals,
--- m mutes the toasts, r refreshes now, [/] select previous/next needs-you,
--- v opens the activity inbox, n starts an agent with hc and attaches to it;
--- Esc closes the inbox, logs, then the focus.
--- Only s and x change terminals, and the window half asks before either.
---
--- Window-only work travels as inert surface metadata. Windows claim a
--- request through an event; this serial worker grants it to just one.
--- Confirmed send/interrupt events are still checked against the latest list.
---
--- The selected terminal's card adds `hc get <address> --json` (model, start
--- time, exit code): fetched 200 ms after the selection settles, at most once
--- every 10 seconds per terminal. Local artifact discovery uses the same
--- debounce and a 30-second cadence, after a window proves source locality.
--- Only the selection is scanned; rendering never starts a process.
+-- one page: a head row, run stats, filter tabs (All, Needs you, Working, Done),
+-- the terminal tree, and the selected terminal's card beside it (or above it
+-- in a narrow pane), refreshed every two seconds.
 
 local common = require("./common")
 local activity = require("./activity")
 local artifacts = require("./artifacts")
+local hc = require("./hc")
+local tree = require("./tree")
 local ui = tern.ui
 
 local POLL_MS = 2000
@@ -42,47 +23,21 @@ local DETAIL_DEBOUNCE_MS = 200
 local DETAIL_MAX_AGE_MS = 10 * 1000
 local ARTIFACT_MAX_AGE_MS = 30 * 1000
 
--- Layout, in cells. The table's columns are sized from the rows it shows
--- (widest cell plus padding), so the choice below is what the table can
--- really draw: Terminal, Status and Worktree always; then Turn, Agent,
--- Where (only when the rows differ) and the address after the name while
--- they fit. The card sits beside the table (at CARD_CH) only when the table
--- keeps Terminal, Status, Worktree, Turn and Agent there; otherwise it goes
--- under the table.
 local CARD_CH = 48
 local CARD_MIN_CH = 40
-local VIEW_GAP = 2
 local PAGE_PAD = 6
-local COL_PAD = 2
 local LEAF_MAX = 24
 local NARROW_COLS = 72
--- A name past NAME_MAX cells (less its tree connectors, keeping NAME_MIN) and
--- a `where` past WHERE_MAX are cut with "…" and shown whole in the cell's
--- tooltip, so one long value can't push Where or Agent out of the table.
 local NAME_MAX = 36
 local NAME_MIN = 12
 local WHERE_MAX = 24
 
--- The card's kv value column, in cells, is the card's width less the body's
--- insets (36px left past the head icon, 12px right, the ring), the key column
--- (as wide as "Children"/"Worktree" drawn in sans, plus a cell of margin) and
--- the grid's 14px column gap. Mono values are counted a cell per character.
 local CARD_INSET_CH = 6
 local KV_KEY_CH = 9
 local KV_GAP_CH = 2
 
--- Heights use the window's native flex layout. The list gets the actual
--- height remaining after the chrome and card have their natural heights;
--- the four-row minimum is only a floor. Terminal-cell counts (`cx.rows`)
--- are not sans line counts and cannot safely budget this page.
--- Only natural table extents and the minimum use lines: a native table row
--- is a line plus 6px (4/3 of one), as is the toolbar plus its small gap.
 local ROW_LINES = 4 / 3
--- The list never shrinks below the toolbar, the header and this many rows.
 local MIN_TABLE_ROWS = 4
--- The card's lines outside its facts: head row, five action rows with their
--- gaps, and the body's padding. Beside the table the card's height (with a
--- little slack) bounds the row the two share.
 local CARD_FIXED_H = 12
 local MIN_LOG_LINES = 6
 
@@ -96,43 +51,19 @@ local FILTER_LABEL: { [string]: string } = {
 
 -- Inbox keys are deliberately limited to visible controls and needs navigation.
 local INBOX_KEYS: { [string]: boolean } = {
-	v = true, r = true, m = true, u = true, h = true,
+	v = true, r = true, m = true, u = true, h = true, n = true,
 	["]"] = true, ["["] = true, escape = true,
 }
 
 type Term = common.Term
+type Row = tree.Row
+type Counts = tree.Counts
+type Layout = tree.Layout
+type Machine = hc.Machine
+type Problem = hc.Problem
+type Info = hc.Info
 
--- A table row: the terminal, its depth and its tree connectors.
-type Row = { t: Term, depth: number, prefix: string }
-
--- What a terminal said at the last poll, and since when (nil: since before
--- this block first saw it, so unknown).
 type Seen = { status: string, since: number? }
-
-type Machine = { name: string, state: string, why: string, since: number? }
-
--- Why the list could not be loaded: `missing` (no hc) or `failed`.
-type Problem = { kind: string, text: string, detail: string? }
-
--- What `hc get <address> --json` adds for the card. Times are epoch seconds.
-type Info = {
-	state: string,
-	model: string?,
-	created: number?,
-	finished: number?,
-	exit_code: number?,
-	signal: number?,
-	reason: string?,
-	status: string?,
-	status_kind: string?,
-	status_msg: string?,
-	status_since: number?,
-	foreground: string?,
-	run: string?,
-}
-
--- The cached `hc get` of one terminal; `at` is `tern.now()` of the last
--- answer (or failure), which rate-limits the next one.
 type Detail = { info: Info?, error: string?, loading: boolean, at: number? }
 
 type ArtifactState = {
@@ -141,7 +72,6 @@ type ArtifactState = {
 	loading: boolean, waiting: boolean, error: string?, at: number?,
 }
 
--- The last lines `l` read.
 type Logs = {
 	address: string,
 	label: string,
@@ -152,8 +82,6 @@ type Logs = {
 }
 
 type Notice = { text: string, tone: string, at: number }
-
-type Counts = { [string]: number }
 
 type State = {
 	cx: BlockCx,
@@ -168,14 +96,16 @@ type State = {
 	index: number,
 	hidden: number,
 	machines: { Machine },
-	-- How many remote machines hc lists (reachable or not).
 	remotes: number,
 	loading: boolean,
 	manual: boolean?,
+	pending_refresh: boolean,
+	pending_manual: boolean,
 	gen: number,
 	scope_epoch: number,
 	fetched: number?,
 	last_stdout: string?,
+	last_age_render: number,
 	problem: Problem?,
 	timer: TimerHandle?,
 	filter: string,
@@ -191,6 +121,10 @@ type State = {
 	details: { [string]: Detail },
 	detail_timer: TimerHandle?,
 	detail_busy: boolean,
+	pending_detail: string?,
+	pending_detail_force: boolean?,
+	artifact_specs: { artifacts.Spec },
+	artifact_config_sig: string,
 	artifact: ArtifactState,
 	viewer: { state: common.ViewerState, pane: number? },
 	viewer_owner: string?,
@@ -207,24 +141,17 @@ type State = {
 	logs: Logs?,
 	notice: Notice?,
 	requests: { common.WindowRequest },
+	request_timers: { [string]: TimerHandle },
 }
 
 -- A pane id survives a block restart; the state object identifies this run.
 local running: { [number]: State } = {}
 local schedule_artifacts: (State, boolean?) -> ()
-
--- The hc that last started.
-local hc_path: string? = nil
 local request_serial = 0
 
 local function str(v: any): string?
 	return if type(v) == "string" and v ~= "" then v else nil
 end
-
-local function num(v: any): number?
-	return if type(v) == "number" then v else nil
-end
-
 
 local function recent_scopes(): { string }
 	local out: { string } = {}
@@ -247,9 +174,20 @@ local function remember_scope(run: string?)
 	while #scopes > 12 do table.remove(scopes) end
 	pcall(tern.kv.set, common.KV_SCOPES, scopes)
 end
--- Epoch milliseconds to epoch seconds.
-local function secs(v: any): number?
-	return if type(v) == "number" then v / 1000 else nil
+
+local function cancel_request_timer(state: State, id: string)
+	local handle = state.request_timers[id]
+	if handle then
+		handle:cancel()
+		state.request_timers[id] = nil
+	end
+end
+
+local function cancel_all_request_timers(state: State)
+	for id, handle in state.request_timers do
+		handle:cancel()
+		state.request_timers[id] = nil
+	end
 end
 
 local function retire(state: State)
@@ -268,9 +206,14 @@ local function retire(state: State)
 		state.artifact_timer:cancel()
 		state.artifact_timer = nil
 	end
+	cancel_all_request_timers(state)
 	-- Pending processes may still call back; they check `alive` first.
 	state.loading = false
 	state.manual = nil
+	state.pending_refresh = false
+	state.pending_manual = false
+	state.pending_detail = nil
+	state.pending_detail_force = nil
 	state.terms = nil
 	state.rows = {}
 	state.details = {}
@@ -292,21 +235,24 @@ local function alive(state: State): boolean
 	return false
 end
 
--- Replace the selected-only result, so every pending callback has an exact
--- identity to check. A held selection key cancels the debounce, not a process.
+-- Replace the selected-only result so pending callbacks check an exact epoch.
 local function invalidate_artifacts(state: State, configured: { artifacts.Spec }?, signature: string?)
 	if state.artifact_timer then state.artifact_timer:cancel(); state.artifact_timer = nil end
 	local previous = state.artifact
-	local specs = configured or artifacts.config()
+	local specs = configured or state.artifact_specs
+	local sig = signature or (if configured then artifacts.signature(specs) else state.artifact_config_sig)
 	state.artifact = {
 		address = state.cursor, cwd = nil, epoch = previous.epoch + 1,
-		specs = specs, signature = signature or artifacts.signature(specs),
+		specs = specs, signature = sig,
 		matches = {}, loading = false, waiting = false,
 	}
 	state.viewer = { state = "none" }
 	for i = #state.requests, 1, -1 do
-		local verb = state.requests[i].verb
-		if verb == "artifact_check" or verb == "artifact_open" then table.remove(state.requests, i) end
+		local req = state.requests[i]
+		if req.verb == "artifact_check" or req.verb == "artifact_open" then
+			cancel_request_timer(state, req.id)
+			table.remove(state.requests, i)
+		end
 	end
 end
 
@@ -321,7 +267,6 @@ local function first_lines(text: string, n: number): string
 	return table.concat(out, "\n")
 end
 
--- The last `n` lines of `text`, blank lines at either end dropped.
 local function last_lines(text: string, n: number): string
 	local lines = string.split(text, "\n")
 	while #lines > 0 and string.match(lines[#lines], "^%s*$") do
@@ -336,25 +281,16 @@ end
 
 local tilde = common.tilde
 local leaf = common.leaf
+local status_of = tree.status_of
 
 local function width(s: string): number
 	return utf8.len(s) or #s
 end
 
--- The worktree's name, cut in the middle past LEAF_MAX characters (the full
--- path is the cell's tooltip), so a long branch name can't push the other
--- columns out.
 local function short_leaf(cwd: string): string
-	local s = leaf(cwd)
-	local n = width(s)
-	if n <= LEAF_MAX or n ~= #s then
-		return s
-	end
-	local head = (LEAF_MAX - 1) // 2
-	return string.sub(s, 1, head) .. "…" .. string.sub(s, n - (LEAF_MAX - 1 - head) + 1)
+	return common.utf8_truncate_middle(leaf(cwd), LEAF_MAX)
 end
 
--- A duration in seconds, compactly: `12s`, `4m`, `2h 5m`, `3d`.
 local function dur(s: number): string
 	local n = math.max(0, math.floor(s))
 	if n < 60 then
@@ -376,70 +312,6 @@ local function set_notice(state: State, text: string, tone: string)
 	state.notice = { text = text, tone = tone, at = os.time() }
 end
 
--- Starts `hc args…`, trying each place it may be installed; returns the last
--- spawn error when none starts.
-local function run_hc(args: { string }, timeout_ms: number, done: (ProcessResult) -> ()): string?
-	local candidates: { string } = {}
-	if hc_path then
-		table.insert(candidates, hc_path :: string)
-	end
-	for _, c in common.HC do
-		if c ~= hc_path then
-			table.insert(candidates, c)
-		end
-	end
-	local last = "hc is not on this machine's PATH (tried " .. table.concat(common.HC, ", ") .. ")"
-	for _, hc in candidates do
-		if hc == "hc" or tern.fs.exists(hc) then
-			local argv: { string } = { hc }
-			for _, a in args do
-				table.insert(argv, a)
-			end
-			local ok, err = pcall(function()
-				tern.process.run(argv, { timeout_ms = timeout_ms, env = { NO_COLOR = "1" } }, function(result: ProcessResult, _)
-					done(result)
-				end)
-			end)
-			if ok then
-				if hc_path ~= hc then
-					hc_path = hc
-					pcall(tern.kv.set, common.KV_HC, hc)
-				end
-				return nil
-			end
-			last = tostring(err)
-		end
-	end
-	hc_path = nil
-	return last
-end
-
--- What a failed hc run means: hc's own `{error: {kind, message, hint}}`
--- when it printed one, else its first lines.
-local function failure(result: ProcessResult, what: string, timeout_ms: number): string
-	if result.timed_out then
-		return what .. " timed out after " .. math.floor(timeout_ms / 1000) .. " s."
-	end
-	local ok, data = pcall(tern.json.decode, result.stderr)
-	if ok and type(data) == "table" and type(data.error) == "table" then
-		local e = data.error
-		local message = str(e.message) or "failed"
-		local kind = str(e.kind)
-		local text = what .. (if kind then " (" .. kind .. ")" else "") .. ": " .. message
-		local hint = str(e.hint)
-		return if hint then text .. " " .. hint else text
-	end
-	local err = first_lines(result.stderr, 3)
-	if err == "" then
-		err = first_lines(result.stdout, 3)
-	end
-	return what .. " exited with status " .. result.status .. (if err ~= "" then ": " .. err else ".")
-end
-
-local function status_of(t: Term): string
-	return if t.state ~= "live" then t.state else t.status
-end
-
 local function label_of(t: Term): string
 	return if t.name then t.name .. " (" .. t.address .. ")" else t.address
 end
@@ -452,264 +324,94 @@ local function is_remote(address: string): boolean
 	return string.find(address, "/", 1, true) ~= nil
 end
 
--- Interrupting makes sense while the program is busy or waiting; a done,
--- idle or finished terminal has nothing to stop.
 local function interruptible(t: Term): boolean
 	local s = status_of(t)
 	return t.state == "live" and s ~= "done" and s ~= "idle"
 end
 
--- The terminals, hidden count, unreachable machines and number of remote
--- machines in `hc ls --json`, or nil. `status` is a word in `ls` and
--- `{app, state}` in `get`; both are read.
-local function parse(stdout: string): ({ Term }?, number, { Machine }, number)
-	local ok, data = pcall(tern.json.decode, stdout)
-	if not ok or type(data) ~= "table" or type(data.terminals) ~= "table" then
-		return nil, 0, {}, 0
-	end
-	local list: { Term } = {}
-	for _, item in data.terminals do
-		local address = if type(item) == "table" then str(item.address) else nil
-		if address then
-			local s = item.status
-			local word = if type(s) == "table" then str(s.state) else str(s)
-			local agent = str(item.agent) or (if type(s) == "table" then str(s.app) else nil) or "program"
-			table.insert(list, {
-				address = address,
-				name = str(item.name),
-				agent = agent,
-				cwd = str(item.cwd) or "",
-				status = word or "running",
-				state = str(item.state) or "live",
-				turn = num(item.turn),
-				where = str(item.where) or "",
-				parent = str(item.parent),
-				exit_code = num(item.exit_code),
-				reason = str(item.reason),
-			})
-		end
-	end
-	local machines: { Machine } = {}
-	local remotes = 0
-	if type(data.machines) == "table" then
-		for _, m in data.machines do
-			if type(m) == "table" then
-				remotes += 1
-				if str(m.why) then
-					table.insert(machines, {
-						name = str(m.name) or "?",
-						state = str(m.state) or "?",
-						why = m.why,
-						since = secs(m.since_ms),
-					})
-				end
-			end
-		end
-	end
-	return list, num(data.hidden_finished) or 0, machines, remotes
-end
-
--- The model a command line names (`-m X`, `--model X`, `--model=X`).
-local function model_of(argv: any): string?
-	if type(argv) ~= "table" then
-		return nil
-	end
-	for i, a in argv do
-		if type(a) == "string" then
-			if (a == "-m" or a == "--model") and str(argv[i + 1]) then
-				return argv[i + 1]
-			end
-			local v = string.match(a, "^%-%-model=(.+)$")
-			if v then
-				return v
-			end
-		end
-	end
-	return nil
-end
-
--- One terminal in `hc get <address> --json`, or nil.
-local function parse_info(stdout: string): Info?
-	local ok, data = pcall(tern.json.decode, stdout)
-	if not ok or type(data) ~= "table" or not str(data.address) then
-		return nil
-	end
-	local s = data.status
-	local fg = if type(data.foreground) == "table" then data.foreground else nil
-	local labels = if type(data.labels) == "table" then data.labels else nil
-	return {
-		state = str(data.state) or "live",
-		model = model_of(data.argv) or (if fg then model_of(fg.argv) else nil),
-		created = secs(data.created_ms),
-		finished = secs(data.finished_ms),
-		exit_code = num(data.exit_code),
-		signal = num(data.signal),
-		reason = str(data.reason),
-		status = if type(s) == "table" then str(s.state) else str(s),
-		status_kind = if type(s) == "table" then str(s.kind) else nil,
-		status_msg = if type(s) == "table" then str(s.msg) else nil,
-		status_since = secs(data.status_ms),
-		foreground = if fg then str(fg.name) else nil,
-		run = if labels then str(labels.run) else nil,
-	}
-end
-
--- Rows for `list`: parents before their children, depth-first in hc's
--- order, with ├─ └─ │ connectors. A terminal whose parent isn't in `list` is
--- a root; a parent cycle's terminals become roots too.
-local function tree(list: { Term }): { Row }
-	local present: { [string]: boolean } = {}
-	for _, t in list do
-		present[t.address] = true
-	end
-	local kids: { [string]: { Term } } = {}
-	local roots: { Term } = {}
-	for _, t in list do
-		local p = t.parent
-		if p and p ~= t.address and present[p] then
-			local k = kids[p] or {}
-			table.insert(k, t)
-			kids[p] = k
-		else
-			table.insert(roots, t)
-		end
-	end
-	local out: { Row } = {}
-	local seen: { [string]: boolean } = {}
-	local function walk(t: Term, depth: number, guide: string, last: boolean)
-		if seen[t.address] then
-			return
-		end
-		seen[t.address] = true
-		local prefix = if depth == 0 then "" else guide .. (if last then "└─ " else "├─ ")
-		table.insert(out, { t = t, depth = depth, prefix = prefix })
-		local children = kids[t.address]
-		if children then
-			local inner = if depth == 0 then "" else guide .. (if last then "  " else "│ ")
-			for i, c in children do
-				walk(c, depth + 1, inner, i == #children)
-			end
-		end
-	end
-	for _, r in roots do
-		walk(r, 0, "", true)
-	end
-	for _, t in list do
-		walk(t, 0, "", true)
-	end
-	return out
-end
-
-local function matches(filter: string, t: Term): boolean
-	local s = status_of(t)
-	if filter == "needs" then
-		return s == "blocked" or s == "error"
-	elseif filter == "working" then
-		return s == "working"
-	elseif filter == "done" then
-		return s == "done" or s == "idle" or s == "finished"
-	end
-	return true
-end
-
--- The terminals the table shows: the focused subtree (when one is), then
--- the filter.
-local function visible(state: State): { Term }
-	local scope: { [string]: boolean }? = nil
-	local root = state.subtree
-	if root and state.by_addr[root] then
-		local inside: { [string]: boolean } = {}
-		local stack: { string } = { root }
-		while #stack > 0 do
-			local a = table.remove(stack) :: string
-			if not inside[a] then
-				inside[a] = true
-				local children: { string } = state.kids[a] or {}
-				for _, c in children do
-					table.insert(stack, c)
-				end
-			end
-		end
-		scope = inside
-	end
-	local out: { Term } = {}
-	local terms: { Term } = state.terms or {}
-	for _, t in terms do
-		if (scope == nil or (scope :: { [string]: boolean })[t.address]) and matches(state.filter, t) then
-			table.insert(out, t)
-		end
-	end
-	return out
-end
-
-local function counts(state: State): Counts
-	local c: Counts = {}
-	local terms: { Term } = state.terms or {}
-	for _, t in terms do
-		local s = status_of(t)
-		c[s] = (c[s] or 0) + 1
-	end
-	return c
-end
-
 -- Ledger reads/writes happen in callbacks, never in view/title formatters.
--- Every console caches its own scope's history; a read/clear is shared.
-local function sync_activity()
+-- Every console caches its own scope's history; pass `skip` when the caller
+-- will render that state once at the end of its own callback.
+local function sync_activity(skip: State?)
+	local scopes = recent_scopes()
 	for _, state in running do
 		if alive(state) then
-			state.scopes = recent_scopes()
+			state.scopes = scopes
 			state.activity = activity.list(state.run)
 			state.unread = activity.unread(state.run)
 			state.activity_problem = activity.status()
-			state.cx:render()
+			if state ~= skip then
+				state.cx:render()
+			end
 		end
 	end
 end
 
--- Fetches the card's `hc get` for `address`, unless one is running or the
--- last answer is younger than 10 seconds.
-local function fetch_detail(state: State, address: string)
-	if state.detail_busy then return end
+local function fetch_detail(state: State, address: string, force: boolean?)
+	if state.detail_busy then
+		state.pending_detail = address
+		if force then
+			state.pending_detail_force = true
+		end
+		return
+	end
 	local d = state.details[address]
-	if d and (d.loading or (d.at and tern.now() - (d.at :: number) < DETAIL_MAX_AGE_MS)) then
+	if d and (d.loading or (not force and d.at and tern.now() - (d.at :: number) < DETAIL_MAX_AGE_MS)) then
 		return
 	end
 	local entry: Detail = d or { info = nil, error = nil, loading = false, at = nil }
 	entry.loading = true
 	state.detail_busy = true
 	state.details[address] = entry
-	local spawn_error = run_hc({ "get", address, "--json" }, GET_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run(hc.get_args(address), GET_TIMEOUT_MS, function(result)
 		if not alive(state) then return end
 		state.detail_busy = false
+		local pending = state.pending_detail
+		local pending_force = state.pending_detail_force
+		state.pending_detail = nil
+		state.pending_detail_force = nil
 		if state.details[address] ~= entry then
-			if state.cursor then fetch_detail(state, state.cursor) end
+			local next_addr = pending or state.cursor
+			if next_addr and state.by_addr[next_addr] then
+				fetch_detail(state, next_addr, pending_force)
+			end
 			return
 		end
 		entry.loading = false
 		entry.at = tern.now()
 		if result.status == 0 then
-			local info = parse_info(result.stdout)
+			local info, parse_err = hc.parse_info(result.stdout)
 			if info then
 				entry.info = info
 				remember_scope(info.run)
 				if info.run then
 					activity.note_run(address, info.run)
-					sync_activity()
+					sync_activity(state)
 				end
 				entry.error = nil
 			else
-				entry.error = "hc get printed something other than a terminal."
+				entry.error = parse_err or "hc get printed something other than a terminal."
 			end
 		else
-			entry.error = failure(result, "hc get", GET_TIMEOUT_MS)
+			entry.error = hc.failure(result, "hc get", GET_TIMEOUT_MS).text
 		end
+		state.last_age_render = os.time()
 		state.cx:render()
+		local next_addr: string? = if pending and pending ~= address then pending
+			elseif state.cursor and state.cursor ~= address then state.cursor
+			else nil
+		if next_addr and state.by_addr[next_addr] then
+			fetch_detail(state, next_addr, pending_force)
+		end
 	end)
 	if spawn_error then
 		state.detail_busy = false
+		state.pending_detail = nil
+		state.pending_detail_force = nil
 		entry.loading = false
 		entry.at = tern.now()
 		entry.error = "Tern could not start hc: " .. spawn_error
+		state.cx:render()
 	end
 end
 
@@ -746,12 +448,14 @@ local function set_cursor(state: State, address: string?, index: number)
 	end
 end
 
--- Rebuilds the rows and keeps the cursor on its terminal, else on the row
--- where it was.
 local function rebuild(state: State)
-	state.rows = tree(visible(state))
+	local terms: { Term } = state.terms or {}
+	state.rows = tree.build_rows(terms, state.by_addr, state.kids, {
+		filter = state.filter,
+		subtree = state.subtree,
+	})
 	for i, r in state.rows do
-		if r.t.address == state.cursor then
+		if r.term.address == state.cursor then
 			state.index = i
 			return
 		end
@@ -759,7 +463,7 @@ local function rebuild(state: State)
 	local n = #state.rows
 	local i = math.clamp(state.index, 1, math.max(1, n))
 	local row = state.rows[i]
-	set_cursor(state, if row then row.t.address else nil, if row then i else 0)
+	set_cursor(state, if row then row.term.address else nil, if row then i else 0)
 end
 
 -- Navigate the complete current-scope tree, not a filtered or focused view.
@@ -773,26 +477,19 @@ local function next_needs(state: State, step: number): boolean
 			else "Waiting for the first list; will select the " .. (if step == 1 then "next" else "previous") .. " terminal that needs you.", "muted")
 		return false
 	end
-	local ordered = tree(terms)
-	local at = if step == 1 then 0 else #ordered + 1
-	for i, row in ordered do
-		if row.t.address == state.cursor then at = i; break end
-	end
 	local fetched = state.fetched
 	local stale = state.problem ~= nil or (fetched ~= nil and os.time() - fetched > 2 * POLL_MS / 1000)
-	for offset = 1, #ordered do
-		local row = ordered[(at - 1 + step * offset) % #ordered + 1]
-		if matches("needs", row.t) then
-			state.inbox = false
-			state.subtree = nil
-			state.filter = "needs"
-			set_cursor(state, row.t.address, 1)
-			rebuild(state)
-			set_notice(state, "Selected " .. label_of(row.t) .. (if stale
-				then " from the cached list; it may be out of date."
-				else " — needs you."), if stale then "warning" else "info")
-			return true
-		end
+	local target = tree.next_needs(terms, state.by_addr, state.kids, state.cursor, step)
+	if target then
+		state.inbox = false
+		state.subtree = nil
+		state.filter = "needs"
+		set_cursor(state, target.address, 1)
+		rebuild(state)
+		set_notice(state, "Selected " .. label_of(target) .. (if stale
+			then " from the cached list; it may be out of date."
+			else " — needs you."), if stale then "warning" else "info")
+		return true
 	end
 	set_notice(state, "No blocked or errored terminals in this scope" .. (if stale
 		then " in the cached list; it may be out of date." else "."), if stale then "warning" else "info")
@@ -800,8 +497,7 @@ local function next_needs(state: State, step: number): boolean
 end
 
 -- Only newly added ledger events toast, once globally even when several
--- consoles observe the same transition. Prefer any alive, unmuted relevant
--- console, not necessarily the observer that happened to finish its poll first.
+-- consoles observe the same transition.
 local function announce(events: { activity.Event })
 	for _, event in events do
 		local recipient: State? = nil
@@ -846,7 +542,6 @@ end
 -- ages and history, including non-selected finishes while h is off.
 local function present(state: State)
 	local terms: { Term } = {}
-	local by: { [string]: Term } = {}
 	local hidden = 0
 	local observed: { Term } = state.observed or {}
 	for _, t in observed do
@@ -854,18 +549,9 @@ local function present(state: State)
 			hidden += 1
 		else
 			table.insert(terms, t)
-			by[t.address] = t
 		end
 	end
-	local kids: { [string]: { string } } = {}
-	for _, t in terms do
-		local parent = t.parent
-		if parent and parent ~= t.address and by[parent] then
-			local children = kids[parent] or {}
-			table.insert(children, t.address)
-			kids[parent] = children
-		end
-	end
+	local by, kids = tree.build_index(terms)
 	state.terms, state.by_addr, state.kids = terms, by, kids
 	state.hidden = hidden
 	local root = state.subtree
@@ -898,8 +584,6 @@ local function apply(state: State, terms: { Term }, machines: { Machine }, remot
 	state.seen, state.observed = seen, terms
 	state.machines, state.remotes = machines, remotes
 	local events = activity.observe(terms, state.run, request_at)
-	-- Details already cached by All can establish a run association without
-	-- introducing discovery requests or per-row detail polling.
 	for _, t in terms do
 		local detail = state.details[t.address]
 		local info = if detail then detail.info else nil
@@ -920,74 +604,138 @@ local function apply(state: State, terms: { Term }, machines: { Machine }, remot
 		end
 	end
 	announce(events)
-	sync_activity()
+	sync_activity(state)
 end
 
-local function ls_args(state: State): { string }
-	local args = { "ls", "--json", "--all" }
-	if state.run then
-		table.insert(args, "--label")
-		table.insert(args, "run=" .. (state.run :: string))
+local function needs_age_tick(state: State, now: number): boolean
+	local elapsed = now - state.last_age_render
+	if elapsed < 2 then
+		return false
 	end
-	return args
+	local has_coarse_age = #state.machines > 0
+	for _, r in state.rows do
+		local s = state.seen[r.term.address]
+		if s and s.since and s.status == status_of(r.term) then
+			if now - (s.since :: number) < 60 then
+				return true
+			end
+			has_coarse_age = true
+		end
+	end
+	if state.cursor then
+		local d = state.details[state.cursor :: string]
+		local info = if d then d.info else nil
+		if info then
+			local t = info.status_since or info.created or info.finished
+			if t then
+				if now - t < 60 then
+					return true
+				end
+				has_coarse_age = true
+			end
+		end
+	end
+	return has_coarse_age and elapsed >= 30
 end
 
 local function refresh(state: State, manual: boolean?)
-	if not alive(state) or state.loading then
+	if not alive(state) then
+		return
+	end
+	if state.loading then
+		if manual then
+			state.pending_refresh = true
+			state.pending_manual = true
+		end
 		return
 	end
 	state.loading = true
 	state.manual = manual
+	state.pending_refresh = false
+	state.pending_manual = false
 	local gen = state.gen
 	local request_at = tern.now()
-	local spawn_error = run_hc(ls_args(state), LS_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run(hc.ls_args(state.run), LS_TIMEOUT_MS, function(result)
 		if not alive(state) then
 			return
 		end
+		local was_manual = state.manual == true
 		state.loading = false
 		state.manual = nil
 		if gen ~= state.gen then
-			-- The run scope changed while this request was in flight.
-			refresh(state)
+			local pm = state.pending_manual
+			state.pending_refresh = false
+			state.pending_manual = false
+			refresh(state, pm)
 			return
 		end
+		local now = os.time()
+		local should_render = false
 		if result.status ~= 0 then
-			state.problem = { kind = "failed", text = failure(result, "hc ls", LS_TIMEOUT_MS) }
+			state.problem = hc.failure(result, "hc ls", LS_TIMEOUT_MS)
+			should_render = true
 		elseif result.stdout == state.last_stdout then
-			-- The same list as last time: nothing changed but the clock.
+			local had_problem = state.problem ~= nil
 			state.problem = nil
-			state.fetched = os.time()
-			-- Still advance request ordering and associate known run labels.
+			state.fetched = now
 			local observed: { Term } = state.observed or {}
-			announce(activity.observe(observed, state.run, request_at))
-			sync_activity()
+			local events = activity.observe(observed, state.run, request_at)
+			if #events > 0 then
+				announce(events)
+				sync_activity(state)
+				should_render = true
+			elseif had_problem or was_manual or needs_age_tick(state, now) then
+				should_render = true
+			end
 		else
-			local terms, _hidden, machines, remotes = parse(result.stdout)
-			if terms then
+			local payload, parse_err = hc.parse_list(result.stdout)
+			if payload then
 				state.last_stdout = result.stdout
 				state.problem = nil
-				state.fetched = os.time()
-				apply(state, terms, machines, remotes, request_at)
+				state.fetched = now
+				apply(state, payload.terms, payload.machines, payload.remotes, request_at)
+				should_render = true
 			else
 				state.problem = {
 					kind = "failed",
-					text = "hc ls printed something other than its JSON list.",
+					text = parse_err or "hc ls printed something other than its JSON list.",
 					detail = string.sub(result.stdout, 1, 200),
 				}
+				should_render = true
 			end
 		end
-		-- The selected card refreshes at most every 10 s; while the selection
-		-- is still moving, the debounce timer fetches it instead.
-		if state.cursor and not state.detail_timer then
-			fetch_detail(state, state.cursor :: string)
+		if state.pending_refresh then
+			local pm = state.pending_manual
+			state.pending_refresh = false
+			state.pending_manual = false
+			if should_render then
+				state.last_age_render = now
+				state.cx:render()
+			end
+			refresh(state, pm)
+			return
 		end
-		schedule_artifacts(state)
-		state.cx:render()
+		if state.cursor and (was_manual or not state.detail_timer) then
+			local addr = state.cursor :: string
+			local before_detail = state.details[addr]
+			local was_loading = before_detail ~= nil and before_detail.loading
+			fetch_detail(state, addr, was_manual)
+			local after_detail = state.details[addr]
+			if after_detail ~= nil and after_detail.info == nil and after_detail.loading ~= was_loading then
+				should_render = true
+			end
+		end
+		schedule_artifacts(state, was_manual)
+		if should_render then
+			state.last_age_render = now
+			state.cx:render()
+		end
 	end)
 	if spawn_error then
 		state.loading = false
 		state.manual = nil
 		state.problem = { kind = "missing", text = "Tern could not start hc.", detail = spawn_error }
+		state.last_age_render = os.time()
 		state.cx:render()
 	end
 end
@@ -1005,6 +753,9 @@ local function switch_scope(state: State, value: string)
 	state.scope_epoch += 1
 	state.pending_read = nil
 	state.pending_next = nil
+	state.pending_detail = nil
+	state.pending_detail_force = nil
+	cancel_all_request_timers(state)
 	state.requests = {}
 	state.terms = nil
 	state.observed = nil
@@ -1025,24 +776,24 @@ local function switch_scope(state: State, value: string)
 	end
 	pcall(tern.kv.set, common.KV_PANE_SCOPES, next_entries)
 	set_notice(state, if run then "Run " .. run else "All terminals", "muted")
-	sync_activity()
+	if state.loading then
+		state.pending_refresh = true
+	end
+	sync_activity(state)
 	refresh(state)
 end
 
--- A reporter is a window VM, not a window key shared by remote replicas.
--- Reuse the ordinary pane clock to expire a vanished/reloaded VM; no extra
--- timer or hc request. Claimed actions remain bound until ACK/expiry: a lost
--- reporter lease is never evidence that its granted action did not execute.
-local function expire_viewer(state: State)
-	if state.viewer_owner == nil or tern.now() < state.viewer_until then return end
+-- Reuse the ordinary pane clock to expire a vanished/reloaded reporter VM.
+local function expire_viewer(state: State): boolean
+	if state.viewer_owner == nil or tern.now() < state.viewer_until then return false end
 	state.viewer_owner, state.viewer_until = nil, 0
 	state.viewer = { state = "none" }
 	for _, request in state.requests do
 		if request.mode == "read" and request.owner == nil then request.viewer_owner = nil end
 	end
+	return true
 end
 
--- One pending timer per live run.
 local function poll(state: State)
 	if not alive(state) or state.timer then
 		return
@@ -1052,14 +803,21 @@ local function poll(state: State)
 			return
 		end
 		state.timer = nil
-		expire_viewer(state)
+		local viewer_expired = expire_viewer(state)
+		local notice_expired = false
+		if state.notice and os.time() - state.notice.at >= NOTICE_S then
+			state.notice = nil
+			notice_expired = true
+		end
 		refresh(state)
-		state.cx:render()
+		if viewer_expired or notice_expired then
+			state.last_age_render = os.time()
+			state.cx:render()
+		end
 		poll(state)
 	end)
 end
 
--- Reads the selected terminal, or a logs card's explicit target, once.
 local function read_logs(state: State, address: string?)
 	if state.read_busy then
 		state.pending_read = address or state.cursor
@@ -1084,7 +842,7 @@ local function read_logs(state: State, address: string?)
 	}
 	state.logs = logs
 	state.read_busy = true
-	local spawn_error = run_hc({ "read", term.address, "--lines", tostring(READ_LINES) }, READ_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run(hc.read_args(term.address, READ_LINES), READ_TIMEOUT_MS, function(result)
 		if not alive(state) then return end
 		state.read_busy = false
 		local pending = state.pending_read
@@ -1099,7 +857,7 @@ local function read_logs(state: State, address: string?)
 			logs.text = last_lines(result.stdout, READ_LINES)
 			logs.error = nil
 		else
-			logs.error = failure(result, "hc read", READ_TIMEOUT_MS)
+			logs.error = hc.failure(result, "hc read", READ_TIMEOUT_MS).text
 		end
 		state.cx:render()
 		if pending then read_logs(state, pending) end
@@ -1108,10 +866,10 @@ local function read_logs(state: State, address: string?)
 		state.read_busy = false
 		logs.loading = false
 		logs.error = "Tern could not start hc: " .. spawn_error
+		state.cx:render()
 	end
 end
 
--- Runs a confirmed send or interrupt and reports how it went.
 local function act(state: State, verb: string, args: { string }, label: string)
 	if state.act_busy then
 		set_notice(state, "An action is still running; wait for its result.", "warning")
@@ -1119,7 +877,7 @@ local function act(state: State, verb: string, args: { string }, label: string)
 	end
 	state.act_busy = true
 	set_notice(state, (if verb == "send" then "Sending to " else "Interrupting ") .. label .. "…", "muted")
-	local spawn_error = run_hc(args, ACT_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run(args, ACT_TIMEOUT_MS, function(result)
 		if not alive(state) then
 			return
 		end
@@ -1133,14 +891,18 @@ local function act(state: State, verb: string, args: { string }, label: string)
 			local head = if verb == "send" then "Sent to " .. label else "Interrupted " .. label
 			set_notice(state, head .. (if said ~= "" then ": " .. string.sub(said, 1, 120) else "."), "success")
 		else
-			set_notice(state, failure(result, "hc " .. verb, ACT_TIMEOUT_MS), "error")
+			set_notice(state, hc.failure(result, "hc " .. verb, ACT_TIMEOUT_MS).text, "error")
 		end
 		state.cx:render()
+		if state.loading then
+			state.pending_refresh = true
+		end
 		refresh(state)
 	end)
 	if spawn_error then
 		state.act_busy = false
 		set_notice(state, "Tern could not start hc: " .. spawn_error, "error")
+		state.cx:render()
 	end
 end
 
@@ -1155,7 +917,6 @@ local TONES: { [string]: string } = {
 	finished = "muted",
 }
 
--- The status word's span tokens: blocked and error take a weight step.
 local WORDS: { [string]: string } = {
 	working = "accent",
 	blocked = "warning strong",
@@ -1165,54 +926,15 @@ local WORDS: { [string]: string } = {
 	finished = "muted",
 }
 
--- Icons Tern ships for the programs hc reports (Elements › Data › Icon
--- names); any other agent is shown as text.
-local AGENT_ICONS: { [string]: string } = {
-	codex = "app-codex",
-	hermes = "app-hermes",
-	omp = "app-omp",
-	claude = "app-claude",
-	pi = "pi-mark",
-	antigravity = "provider-google",
-	agy = "provider-google",
-	opencode = "code",
-	python = "app-python",
-	python3 = "app-python",
-	node = "app-node",
-	bun = "app-bun",
-	deno = "app-deno",
-	docker = "app-docker",
-	vim = "app-vim",
-	nvim = "app-vim",
-	htop = "app-htop",
-	btop = "app-btop",
-	zsh = "terminal",
-	bash = "terminal",
-	sh = "terminal",
-	fish = "terminal",
-	powershell = "terminal",
-	["powershell.exe"] = "terminal",
-	pwsh = "terminal",
-	["pwsh.exe"] = "terminal",
-	cmd = "terminal",
-	["cmd.exe"] = "terminal",
-}
-
--- Agents drive a full-screen TUI; a Watch viewer gives them a tab of their
--- own so its width matches the source instead of wrapping the newest frame.
-local AGENT_NAMES: { [string]: boolean } = {
-	claude = true, codex = true, hermes = true, omp = true, pi = true,
-	antigravity = true, agy = true, opencode = true, gemini = true,
-	["claude-code"] = true,
-}
+local function agent_icon(agent: string): string?
+	return common.AGENT_ICONS[common.agent_key(agent)]
+end
 
 local function agent_like(t: Term): boolean
 	if (t.turn or 0) > 0 then return true end
-	local name = string.gsub(string.lower(t.agent), "\\", "/")
-	name = string.match(name, "([^/]+)$") or name
-	name = string.match(name, "^(.-)%.[%a%d]+$") or name
-	if AGENT_NAMES[name] then return true end
-	for _, prefix in ipairs({ "claude-", "codex-", "hermes-", "antigravity-", "opencode-", "gemini-" }) do
+	local name = common.agent_key(t.agent)
+	if common.AGENT_NAMES[name] then return true end
+	for _, prefix in { "claude-", "codex-", "hermes-", "antigravity-", "opencode-", "gemini-" } do
 		if string.sub(name, 1, #prefix) == prefix then return true end
 	end
 	return false
@@ -1225,7 +947,6 @@ local function button(label: string, action: string, props: { [string]: any }?):
 	return ui.button(label, p)
 end
 
--- How long the terminal has said its status, when this block saw it change.
 local function since_of(state: State, t: Term): number?
 	local s = state.seen[t.address]
 	return if s and s.status == status_of(t) then s.since else nil
@@ -1254,7 +975,7 @@ local function status_cell(state: State, t: Term): Cell
 end
 
 local function agent_cell(t: Term): Cell
-	local icon = AGENT_ICONS[t.agent]
+	local icon = agent_icon(t.agent)
 	if icon then
 		local cell: TextCell = { text = t.agent, icon = icon }
 		return cell
@@ -1262,8 +983,6 @@ local function agent_cell(t: Term): Cell
 	return t.agent
 end
 
--- At most `n` cells of `s`, cut at the end with "…" (the full text goes in
--- the cell's tooltip).
 local function clip(s: string, n: number): string
 	if width(s) <= n then
 		return s
@@ -1272,33 +991,26 @@ local function clip(s: string, n: number): string
 	return if cut then string.sub(s, 1, cut - 1) .. "…" else s
 end
 
--- The machine of a remote address (`build-box/t10` → `build-box`).
 local function machine_of(address: string): string?
 	return string.match(address, "^(.+)/[^/]+$")
 end
 
--- What a named remote terminal shows before its name, so the machine stays
--- visible even when the address after the name doesn't fit: `machine/`.
--- A nameless terminal shows its whole address, machine included.
 local function machine_tag(t: Term): string
 	local m = if t.name then machine_of(t.address) else nil
 	return if m then m .. "/" else ""
 end
 
--- The name as the Terminal column draws it: cut so a very long name can't
--- take the room of Where and the other columns.
 local function shown_name(r: Row): string
-	local lead = width(r.prefix) + width(machine_tag(r.t))
-	return clip(r.t.name or r.t.address, math.max(NAME_MIN, NAME_MAX - lead))
+	local lead = width(r.prefix) + width(machine_tag(r.term))
+	return clip(r.term.name or r.term.address, math.max(NAME_MIN, NAME_MAX - lead))
 end
 
--- The address after a name: its local part when the machine already leads.
 local function shown_address(t: Term): string
 	return if machine_tag(t) ~= "" then string.match(t.address, "[^/]+$") or t.address else t.address
 end
 
 local function name_cell(r: Row, address: boolean): Cell
-	local t = r.t
+	local t = r.term
 	local spans: { Span | string } = {}
 	if r.prefix ~= "" then
 		table.insert(spans, ui.span(r.prefix, "dim mono"))
@@ -1330,73 +1042,32 @@ local function worktree_cell(t: Term): Cell
 	return cell
 end
 
--- What the view draws at this width: the card beside or under the table,
--- and which optional columns the table keeps.
-type Layout = {
-	beside: boolean,
-	narrow: boolean,
-	address: boolean,
-	agent: boolean,
-	turn: boolean,
-	where: boolean,
-}
-
--- Picks the layout from the widest cell of each column (headers included),
--- in one pass over the rows.
 local function layout(state: State, cols: number): Layout
-	local name_w, name_addr_w = width("Terminal"), width("Terminal")
-	local agent_w, status_w, turn_w = width("Agent"), width("Status"), width("Turn")
-	local tree_w, where_w = width("Worktree"), width("Where")
-	-- Where is worth a column only when the rows disagree; a uniform value
-	-- stays in the card and reserves no room here.
-	local where_first: string? = nil
-	local where_mixed = false
-	for _, r in state.rows do
-		local t = r.t
-		local base = width(r.prefix) + width(machine_tag(t)) + width(shown_name(r))
-		name_w = math.max(name_w, base)
-		name_addr_w = math.max(name_addr_w, base + (if t.name then 2 + width(shown_address(t)) else 0))
-		agent_w = math.max(agent_w, width(t.agent) + (if AGENT_ICONS[t.agent] then 2 else 0))
-		local s = status_of(t)
-		-- dot, word, and room for "  2h 5m" or "  exit 127"
-		status_w = math.max(status_w, 2 + width(s) + (if since_of(state, t) or t.exit_code then 10 else 0))
-		turn_w = math.max(turn_w, #(if t.turn then tostring(t.turn) else ""))
-		tree_w = math.max(tree_w, width(short_leaf(t.cwd)))
-		where_w = math.max(where_w, width(clip(t.where, WHERE_MAX)))
-		if where_first == nil then
-			where_first = t.where
-		elseif t.where ~= where_first then
-			where_mixed = true
-		end
-	end
-	local core = name_w + status_w + tree_w + 3 * COL_PAD
-	local turn = turn_w + COL_PAD
-	local agent = agent_w + COL_PAD
-	local beside_room = cols - PAGE_PAD - CARD_CH - VIEW_GAP
-	local beside = beside_room >= core + turn + agent
-	local room = if beside then beside_room else cols - PAGE_PAD
-	local used = core
-	local function fits(extra: number): boolean
-		if used + extra <= room then
-			used += extra
-			return true
-		end
-		return false
-	end
-	-- Where (when the rows differ) wins over the address after each name:
-	-- the address is also in the card's head.
-	local has_turn = fits(turn)
-	local has_agent = fits(agent)
-	local has_where = where_mixed and fits(where_w + COL_PAD)
-	local has_address = fits(name_addr_w - name_w)
-	return {
-		beside = beside,
-		narrow = cols < NARROW_COLS,
-		address = has_address,
-		agent = has_agent,
-		turn = has_turn,
-		where = has_where,
-	}
+	return tree.layout(state.rows, cols, {
+		width = width,
+		name_base = function(r: Row): number
+			return width(r.prefix) + width(machine_tag(r.term)) + width(shown_name(r))
+		end,
+		name_addr_extra = function(t: Term): number
+			return if t.name then 2 + width(shown_address(t)) else 0
+		end,
+		agent = function(t: Term): number
+			return width(t.agent) + (if agent_icon(t.agent) then 2 else 0)
+		end,
+		status = function(t: Term): number
+			local s = status_of(t)
+			return 2 + width(s) + (if since_of(state, t) or t.exit_code then 10 else 0)
+		end,
+		turn = function(t: Term): number
+			return #(if t.turn then tostring(t.turn) else "")
+		end,
+		worktree = function(t: Term): number
+			return width(short_leaf(t.cwd))
+		end,
+		where = function(t: Term): number
+			return width(clip(t.where, WHERE_MAX))
+		end,
+	})
 end
 
 local function head_view(state: State): Node
@@ -1441,8 +1112,6 @@ local function head_view(state: State): Node
 			title = "Refresh now (R)",
 		}),
 	}
-	-- Let the window wrap at its actual sans width: cx.cols is terminal
-	-- geometry and can describe a much wider pane on another client.
 	return ui.node("row", { key = "head", role = "herd.head", justify = "between", align = "center", gap = "md", wrap = true }, {
 		ui.node("text", { key = "title", spans = spans, basis = "content", max = { w = 1 } }),
 		ui.node("row", { key = "end", gap = "sm", align = "center", wrap = true,
@@ -1450,14 +1119,10 @@ local function head_view(state: State): Node
 	})
 end
 
--- Facts about the run that the tabs don't already count (the tabs and the
--- toolbar carry the status counts and the total): where the terminals run,
--- how many worktrees they use, how much work the turn counters add up to,
--- and the finished terminals out of view. One pass over the list.
 local function stats_view(state: State, c: Counts): Node
 	local terms: { Term } = state.terms or {}
 	local per_cwd: { [string]: number } = {}
-	local worktrees, shared, turns, counted = 0, 0, 0, 0
+	local worktrees, turns, counted = 0, 0, 0
 	local busiest: Term? = nil
 	for _, t in terms do
 		if t.cwd ~= "" then
@@ -1465,8 +1130,6 @@ local function stats_view(state: State, c: Counts): Node
 			per_cwd[t.cwd] = n
 			if n == 1 then
 				worktrees += 1
-			elseif n == 2 then
-				shared += 1
 			end
 		end
 		local turn = t.turn
@@ -1480,7 +1143,7 @@ local function stats_view(state: State, c: Counts): Node
 	end
 	local unreachable = #state.machines
 	local busy = busiest
-	local finished = if state.finished then c.finished or 0 else state.hidden
+	local finished = if state.finished then c.finished else state.hidden
 
 	local items: { StatItem } = {}
 	if state.remotes > 0 or unreachable > 0 then
@@ -1523,17 +1186,16 @@ end
 
 local function tabs_view(state: State, c: Counts): Node
 	local items = {}
-	local terms: { Term } = state.terms or {}
 	local tab_counts: { [string]: number } = {
-		all = #terms,
-		needs = (c.blocked or 0) + (c.error or 0),
-		working = c.working or 0,
-		done = (c.done or 0) + (c.idle or 0) + (c.finished or 0),
+		all = c.all,
+		needs = c.needs,
+		working = c.working,
+		done = c.done,
 	}
 	for _, id in FILTERS do
 		local label: { Span | string } = { ui.span(FILTER_LABEL[id]) }
 		local n = tab_counts[id] or 0
-		if n > 0 and (id ~= "all" or #terms > 0) then
+		if n > 0 and (id ~= "all" or c.all > 0) then
 			table.insert(label, ui.span(" " .. n, if id == "needs" then "warning" else "muted"))
 		end
 		table.insert(items, { id = id, label = label })
@@ -1541,7 +1203,6 @@ local function tabs_view(state: State, c: Counts): Node
 	return ui.node("tabs", { key = "filter", role = "herd.tabs", active = state.filter, items = items })
 end
 
--- One warning card per machine hc can't reach, with hc's reason.
 local function machines_view(state: State): Node?
 	if #state.machines == 0 then
 		return nil
@@ -1570,10 +1231,8 @@ local function empty_text(state: State): string
 	return "No terminals" .. under .. "."
 end
 
-
-
 local function table_view(state: State, lay: Layout): Node
-	local terms = state.terms or {}
+	local terms: { Term } = state.terms or {}
 	if #terms == 0 and state.filter == "all" and not state.subtree then
 		local hidden = state.hidden
 		local text = if state.finished then "hc has no terminals here."
@@ -1591,8 +1250,6 @@ local function table_view(state: State, lay: Layout): Node
 			text = text,
 		}, { action })
 	end
-	-- Priorities match the drop order above, so if Tern still runs short it
-	-- hides Where, then Agent, then Turn, and keeps Worktree.
 	local cols: { Col } = {
 		{ id = "name", head = "Terminal", grow = 1, truncate = "end", priority = 9 },
 	}
@@ -1609,7 +1266,7 @@ local function table_view(state: State, lay: Layout): Node
 	end
 	local rows: { TableRow } = {}
 	for _, r in state.rows do
-		local t = r.t
+		local t = r.term
 		local cells: { Cell } = { name_cell(r, lay.address) }
 		if lay.agent then
 			table.insert(cells, agent_cell(t))
@@ -1631,16 +1288,10 @@ local function table_view(state: State, lay: Layout): Node
 	return node
 end
 
--- The table's height in lines for `n` rows plus the header (each a line
--- plus 6px).
 local function table_h(n: number): number
 	return math.ceil((n + 1) * ROW_LINES)
 end
 
--- How short the list (toolbar over the table box) may get, in lines: the
--- toolbar's line and the 6px under it are one row's worth, then the header
--- and MIN_TABLE_ROWS rows. Nil when the table has no more rows than that, so
--- the list keeps its natural height and never needs to shrink.
 local function list_floor(state: State): number?
 	if #state.rows <= MIN_TABLE_ROWS then
 		return nil
@@ -1648,12 +1299,6 @@ local function list_floor(state: State): number?
 	return table_h(MIN_TABLE_ROWS + 1)
 end
 
--- The table (or its empty state) in a box no taller than the table. With
--- `fill` the box takes the list's height left under the toolbar (see the
--- view): when that is less than the table it scrolls with a persistent bar.
--- No fade covers the selected row. The table keeps its selection in view
--- as the cursor moves. The rows stay one table in tree
--- order, so the connectors never depend on what fits.
 local function table_box(state: State, lay: Layout, fill: boolean): Node
 	local n = #state.rows
 	return ui.node("scroll", {
@@ -1668,8 +1313,6 @@ local function table_box(state: State, lay: Layout, fill: boolean): Node
 	})
 end
 
--- Keeps a part of the page at its natural height (`basis = "content"`: its
--- own size, never shrunk), so only the list gives or takes height.
 local function fixed(node: Node): Node
 	local p: { [string]: any } = node.p or {}
 	p.basis = "content"
@@ -1678,7 +1321,7 @@ local function fixed(node: Node): Node
 end
 
 local function toolbar_view(state: State): Node?
-	local terms = state.terms or {}
+	local terms: { Term } = state.terms or {}
 	local shown = #state.rows
 	local text: string? = nil
 	if state.subtree then
@@ -1702,10 +1345,6 @@ local function selected(state: State): Term?
 	return if state.cursor then state.by_addr[state.cursor :: string] else nil
 end
 
--- The selected terminal's card at its natural height, and that height in
--- lines as far as the card's own content tells it: the parts outside the
--- facts, a line per fact and one per extra line a fact or an error breaks
--- onto. Beside the table it is the floor of the row the two share.
 local function detail_view(state: State, wide: boolean, cols: number): (Node, number)
 	local size: { [string]: any } = { key = "detail", role = "herd.detail" }
 	if wide then
@@ -1800,9 +1439,6 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 		table.insert(items, fact("Children", ui.span(tostring(children), "mono")))
 	end
 	local cwd = tilde(term.cwd)
-	-- One line when the whole path fits the value column; otherwise break
-	-- before the distinctive leaf so it isn't split at the card's edge. A
-	-- card with a long path grows to CARD_CH beside the table.
 	local value_ch = math.max(1, (if wide then CARD_CH else cols - PAGE_PAD) - CARD_INSET_CH - KV_KEY_CH - KV_GAP_CH)
 	local directory, leaf_name = common.split_parent_leaf(cwd)
 	local cwd_lines = if directory and leaf_name and width(cwd) > value_ch then directory .. "\n" .. leaf_name else cwd
@@ -1823,8 +1459,6 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 		facts += math.max(0, math.ceil(width(info.status_msg :: string) / value_ch) - 1)
 	end
 	if waiting then
-		-- The first `hc get` for this terminal is on its way (a remote one
-		-- can take seconds); say what is being asked, not how long.
 		local m = machine_of(term.address)
 		table.insert(body, ui.node("shimmer", {
 			key = "fetching",
@@ -1844,9 +1478,6 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 		then "Worktrees open on this machine only"
 		elseif term.cwd == "" then "hc reports no working directory"
 		else nil
-	-- Actions in deliberate groups: what reaches the terminal (attach, read,
-	-- send), then where to look (its worktree, its subtree), then the one
-	-- destructive action alone at the end of its own row.
 	local artifact_buttons: { Node } = {}
 	local artifact_entry = state.artifact
 	for index, spec in artifact_entry.specs do
@@ -1880,9 +1511,11 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 	}
 	if #viewer_buttons > 0 then
 		table.insert(safe_rows, ui.node("row", { key = "viewer", gap = "sm", wrap = true }, viewer_buttons))
+		facts += 2
 	end
 	if #artifact_buttons > 0 then
 		table.insert(safe_rows, ui.node("row", { key = "artifacts", gap = "sm", wrap = true }, artifact_buttons))
+		facts += 2
 	end
 	table.insert(body, ui.node("col", { key = "actions", role = "herd.actions", gap = "md" }, {
 		ui.node("col", { key = "safe", gap = "sm" }, safe_rows),
@@ -1901,9 +1534,8 @@ local function detail_view(state: State, wide: boolean, cols: number): (Node, nu
 	end
 
 	local meta = if term.name then term.address else nil
-	size.icon = AGENT_ICONS[term.agent] or "terminal"
+	size.icon = agent_icon(term.agent) or "terminal"
 	size.meta = meta
-	-- The card is in `page` when stacked, in its `view` row when beside.
 	size["end"] = if wide then "main.page.view.detail.end" else "main.page.detail.end"
 	return ui.card({ ui.span(term.name or term.address, "strong") }, body, size), CARD_FIXED_H + facts
 end
@@ -1929,8 +1561,6 @@ local function logs_view(state: State, logs: Logs): Node
 		table.insert(body, ui.text(ui.span(logs.error :: string, "error")))
 	end
 	if logs.text then
-		-- The newest lines matter most: a box half the pane tall that starts
-		-- at the end and scrolls up through the rest.
 		local fit = math.clamp(math.floor(state.cx.rows / 2), MIN_LOG_LINES, READ_LINES)
 		table.insert(body, ui.node("scroll", { key = "out", role = "herd.logbox", stick = "end", noun = "line", max = { h = fit .. "lines" } }, {
 			ui.ansi(logs.text :: string),
@@ -1947,9 +1577,6 @@ local function logs_view(state: State, logs: Logs): Node
 	})
 end
 
--- Metadata only: no terminal output, prompts, cwd or commands enter this view.
--- The ledger caps the newest-first cache at 100 events; the list scrolls in
--- the same remaining-height region as the terminal table.
 local function activity_view(state: State): Node
 	local scope = if state.run then "run " .. (state.run :: string) else "All terminals"
 	local actions: Node
@@ -2031,9 +1658,6 @@ local function problem_view(problem: Problem): Node
 	)
 end
 
--- The dock's key legend: only what has no button on screen (moving the
--- selection, Enter on a row, the filter keys); every other action shows its
--- keycap on its own button. Shorter when narrow.
 local LEGEND: { { string } } = {
 	{ "↑↓", "select" },
 	{ "home/end", "jump" },
@@ -2078,7 +1702,7 @@ local function move(state: State, to: number)
 	local i = math.clamp(to, 1, math.max(1, n))
 	local r = state.rows[i]
 	if r then
-		set_cursor(state, r.t.address, i)
+		set_cursor(state, r.term.address, i)
 	end
 end
 
@@ -2111,8 +1735,6 @@ end
 
 local function toggle_finished(state: State)
 	state.finished = not state.finished
-	-- No request generation change, baseline reset or extra poll: h only
-	-- projects the last complete observation into visible terminal rows.
 	if state.observed then present(state) end
 	set_notice(state, if state.finished then "Showing finished terminals." else "Hiding finished terminals.", "muted")
 end
@@ -2133,17 +1755,18 @@ local function enqueue_window(state: State, verb: string, address: string, label
 	local request: common.WindowRequest = {
 		id = tostring(tern.now()) .. ":" .. request_serial,
 		verb = verb, address = address, label = label,
-		hc = hc_path or "hc", expires = tern.now() + 5000,
+		hc = hc.resolved_path(), expires = tern.now() + 5000,
 		mode = if verb == "attach" or verb == "attach_new" then "write"
 			elseif read then "read" else nil,
 		agent = if read and term and agent_like(term) then true else nil,
 		generation = state.scope_epoch,
 		selection = state.artifact.epoch,
-		viewer_owner = if verb == "watch" or verb == "float" or verb == "dock" or verb == "park" then state.viewer_owner else nil,
+		viewer_owner = if read then state.viewer_owner else nil,
 		scopes = if verb == "scope" then recent_scopes() else nil,
 	}
 	table.insert(state.requests, request)
-	tern.timer(5000, function()
+	state.request_timers[request.id] = tern.timer(5000, function()
+		state.request_timers[request.id] = nil
 		if not alive(state) then return end
 		for i, pending in state.requests do
 			if pending.id == request.id then
@@ -2169,9 +1792,6 @@ local function enqueue_window(state: State, verb: string, address: string, label
 	return request
 end
 
--- Herd starts agents itself: the catalog's programs that resolve on PATH.
--- With none found, keep the whole catalog so a sparse PATH cannot hide the
--- menu; hc's own spawn error then explains a failed start.
 local function agent_options(): { common.AgentOption }
 	local found: { common.AgentOption } = {}
 	for _, option in common.AGENTS do
@@ -2185,7 +1805,8 @@ end
 -- hc keeps names unique among live terminals; finished ones free theirs.
 local function fresh_name(state: State, base: string): string
 	local used: { [string]: boolean } = {}
-	for _, term in state.terms or {} do
+	local terms: { Term } = state.terms or {}
+	for _, term in terms do
 		if term.state == "live" and term.name then used[term.name] = true end
 	end
 	if not used[base] then return base end
@@ -2196,7 +1817,6 @@ local function fresh_name(state: State, base: string): string
 	return base .. "-" .. tostring(os.time())
 end
 
--- Asks one window for the agent menu; the chosen id comes back as herd_start.
 local function ask_start_agent(state: State)
 	for _, pending in state.requests do
 		if pending.verb == "start_agent" then return end
@@ -2211,8 +1831,6 @@ local function ask_start_agent(state: State)
 	state.cx:render()
 end
 
--- hc run --bg starts the chosen agent; its reply carries the new address, so
--- an interactive attach opens at once and the console selects that terminal.
 local function start_agent(state: State, id: string)
 	if state.start_busy then
 		set_notice(state, "An agent is still starting; wait for its result.", "warning")
@@ -2228,29 +1846,25 @@ local function start_agent(state: State, id: string)
 	end
 	local option = chosen :: common.AgentOption
 	local name = fresh_name(state, option.id)
-	local args: { string } = { "run", "--bg", "--json", "--name", name }
-	local cwd = state.cx.cwd
-	if cwd ~= "" and common.is_absolute(cwd) then
-		table.insert(args, "--cwd")
-		table.insert(args, cwd)
+	local command: { string } = { option.command }
+	local extra_args: { string } = option.args or {}
+	for _, extra in extra_args do
+		table.insert(command, extra)
 	end
-	if state.run then
-		table.insert(args, "--label")
-		table.insert(args, "run=" .. (state.run :: string))
-	end
-	-- Program flags follow the program: hc stops parsing its own there.
-	table.insert(args, option.command)
-	for _, extra in option.args or {} do
-		table.insert(args, extra)
-	end
+	local args = hc.run_agent_args({
+		name = name,
+		cwd = state.cx.cwd,
+		run = state.run,
+		command = command,
+	})
 	state.start_busy = true
 	set_notice(state, "Starting " .. option.label .. "…", "muted")
 	state.cx:render()
-	local spawn_error = run_hc(args, START_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run(args, START_TIMEOUT_MS, function(result)
 		if not alive(state) then return end
 		state.start_busy = false
 		if result.status ~= 0 then
-			set_notice(state, failure(result, "hc run", START_TIMEOUT_MS), "error")
+			set_notice(state, hc.failure(result, "hc run", START_TIMEOUT_MS).text, "error")
 			state.cx:render()
 			return
 		end
@@ -2271,7 +1885,7 @@ local function start_agent(state: State, id: string)
 		local label = (said_name or name) .. " (" .. started .. ")"
 		set_notice(state, "Started " .. option.label .. " as " .. label .. ".", "success")
 		state.inbox = false
-		state.cursor = started
+		set_cursor(state, started, 1)
 		enqueue_window(state, "attach_new", started, label)
 		refresh(state, true)
 		state.cx:render()
@@ -2279,6 +1893,7 @@ local function start_agent(state: State, id: string)
 	if spawn_error then
 		state.start_busy = false
 		set_notice(state, "Tern could not start hc: " .. spawn_error, "error")
+		state.cx:render()
 	end
 end
 
@@ -2287,10 +1902,8 @@ end
 schedule_artifacts = function(state: State, force: boolean?)
 	local term = if state.cursor then state.by_addr[state.cursor :: string] else nil
 	local entry = state.artifact
-	-- Preferences are shared across window VMs. An explicit local save notifies
-	-- live states immediately; polling also observes saves from another window.
-	local specs = artifacts.config()
-	local signature = artifacts.signature(specs)
+	local specs = state.artifact_specs
+	local signature = state.artifact_config_sig
 	if entry.signature ~= signature or entry.address ~= state.cursor
 		or entry.cwd ~= (if term then term.cwd else nil) then
 		invalidate_artifacts(state, specs, signature)
@@ -2341,7 +1954,11 @@ local function artifact_context(state: State, value: string)
 		or context.generation ~= state.scope_epoch or context.selection ~= entry.epoch
 		or context.config ~= entry.signature or context.address ~= entry.address
 		or state.cursor ~= entry.address then return end
-	if entry.signature ~= artifacts.signature(artifacts.config()) then
+	local latest_specs = artifacts.config()
+	local latest_sig = artifacts.signature(latest_specs)
+	if entry.signature ~= latest_sig then
+		state.artifact_specs = latest_specs
+		state.artifact_config_sig = latest_sig
 		schedule_artifacts(state, true)
 		return
 	end
@@ -2383,46 +2000,37 @@ local function open_artifact(state: State, index: number?)
 	if request then request.path, request.selection, request.config = match.path, entry.epoch, entry.signature end
 end
 
--- Bare `hc --json` retains Terminal.labels, unlike the reduced `hc ls`
--- projection. Discover live run labels once when asked, not per row/poll.
+-- Bare `hc --json` retains Terminal.labels, unlike the reduced `hc ls` projection.
 local function choose_scope(state: State)
 	if state.scope_busy then return end
 	state.scope_busy = true
 	local generation = state.scope_epoch
-	local spawn_error = run_hc({ "--json" }, LS_TIMEOUT_MS, function(result)
+	local spawn_error = hc.run({ "--json" }, LS_TIMEOUT_MS, function(result)
 		if not alive(state) then return end
 		state.scope_busy = false
 		if state.scope_epoch ~= generation then return end
-		local ok, data = pcall(tern.json.decode, result.stdout)
-		if result.status == 0 and ok and type(data) == "table" and type(data.terminals) == "table" then
-			local found: { [string]: boolean } = {}
-			local total = 0
-			for _, terminal in data.terminals do
-				local run = if type(terminal) == "table" and type(terminal.labels) == "table"
-					then common.scope(terminal.labels.run) else nil
-				if run and not found[run] then
-					remember_scope(run)
-					found[run] = true
-					total += 1
-					if total == 12 then break end
-				end
+		local found_scopes, parsed = hc.parse_full_scopes(result.stdout)
+		if result.status == 0 and parsed then
+			for _, run in found_scopes do
+				remember_scope(run)
 			end
 		else
 			set_notice(state, "Run discovery unavailable; choose a remembered label or type one.", "warning")
 		end
 		enqueue_window(state, "scope", state.run or "", "Run scope")
-		sync_activity()
+		sync_activity(state)
 		state.cx:render()
 	end)
 	if spawn_error then
 		state.scope_busy = false
 		enqueue_window(state, "scope", state.run or "", "Run scope")
+		state.cx:render()
 	end
 end
 
 -- Ask one window to do `verb` for the selected terminal. Never broadcast an
 -- open effect: replicas without window.luau would launch a system browser.
-local function ask_window(state: State, cx: BlockCx, verb: string)
+local function ask_window(state: State, verb: string)
 	if verb == "scope" then
 		choose_scope(state)
 		return
@@ -2456,11 +2064,7 @@ local function ask_window(state: State, cx: BlockCx, verb: string)
 	enqueue_window(state, verb, term.address, label_of(term))
 end
 
--- Button clicks, and `herd_send=<json {address, text}>` /
--- `herd_interrupt=<address>` from the window half after the person
--- confirmed. A confirmed action is checked again against the latest list:
--- the terminal may have finished while the dialog was open.
-local function on_action(state: State, cx: BlockCx, act_name: string, value: string?)
+local function on_action(state: State, _cx: BlockCx, act_name: string, value: string?)
 	expire_viewer(state)
 	if (act_name == "herd_claim" or act_name == "herd_ack") and value then
 		local ok, claim = pcall(tern.json.decode, value)
@@ -2475,6 +2079,7 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 						end
 						request.owner = claim.owner
 					elseif act_name == "herd_ack" and request.owner == claim.owner then
+						cancel_request_timer(state, request.id)
 						table.remove(state.requests, i)
 					end
 					break
@@ -2487,7 +2092,7 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 		local ok, snapshot = pcall(tern.json.decode, value)
 		if not ok or type(snapshot) ~= "table"
 			or snapshot.generation ~= state.scope_epoch or snapshot.selection ~= state.artifact.epoch
-			or snapshot.address ~= state.cursor or snapshot.hc ~= (hc_path or "hc")
+			or snapshot.address ~= state.cursor or snapshot.hc ~= hc.resolved_path()
 			or type(snapshot.owner) ~= "string" or #snapshot.owner == 0 or #snapshot.owner > 4096 then return end
 		if act_name == "herd_viewer_claim" then
 			if state.viewer_owner == nil then
@@ -2513,9 +2118,13 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 		artifact_context(state, value)
 		return
 	elseif act_name == "herd_artifact_specs_changed" then
+		local specs = artifacts.config()
+		local sig = artifacts.signature(specs)
 		for _, recipient in running do
 			if alive(recipient) then
-				invalidate_artifacts(recipient)
+				recipient.artifact_specs = specs
+				recipient.artifact_config_sig = sig
+				invalidate_artifacts(recipient, specs, sig)
 				schedule_artifacts(recipient, true)
 				recipient.cx:render()
 			end
@@ -2527,22 +2136,22 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 	end
 	if act_name == "retry" or act_name == "refresh" then
 		refresh(state, true)
-		sync_activity()
+		sync_activity(state)
 	elseif act_name == "activity" then
 		state.inbox = not state.inbox
 		state.clear_armed = nil
-		sync_activity()
+		sync_activity(state)
 	elseif act_name == "activity_back" then
 		state.inbox = false
 		state.clear_armed = nil
 	elseif act_name == "activity_read" then
 		activity.mark_read(state.run)
-		sync_activity()
+		sync_activity(state)
 	elseif act_name == "activity_clear" then
 		if state.clear_armed then
 			state.clear_armed = nil
 			activity.clear(state.run)
-			sync_activity()
+			sync_activity(state)
 		else
 			state.clear_armed = true
 		end
@@ -2554,7 +2163,7 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 		local ok, data = pcall(tern.json.decode, value)
 		if ok and type(data) == "table" and str(data.id) then start_agent(state, data.id :: string) end
 	elseif act_name == "scope" then
-		ask_window(state, cx, "scope")
+		ask_window(state, "scope")
 	elseif act_name == "herd_scope" and value then
 		local ok, run = pcall(tern.json.decode, value)
 		if ok and type(run) == "string" then switch_scope(state, run) end
@@ -2566,7 +2175,7 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 		toggle_mute(state)
 	elseif act_name == "watch" or act_name == "attach" or act_name == "float" or act_name == "dock" or act_name == "park"
 		or act_name == "send" or act_name == "interrupt" or act_name == "worktree" then
-		ask_window(state, cx, act_name)
+		ask_window(state, act_name)
 	elseif act_name == "logs" then
 		read_logs(state)
 	elseif act_name == "logs_again" and state.logs then
@@ -2585,7 +2194,7 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 			if not t or t.state ~= "live" then
 				set_notice(state, "Not sent: " .. data.address .. " is no longer live.", "warning")
 			else
-				act(state, "send", { "send", data.address, data.text }, label_of(t))
+				act(state, "send", hc.send_args(data.address, data.text), label_of(t))
 			end
 		end
 	elseif act_name == "herd_interrupt" and value and value ~= "" then
@@ -2597,7 +2206,7 @@ local function on_action(state: State, cx: BlockCx, act_name: string, value: str
 		elseif not interruptible(t) then
 			set_notice(state, "Not interrupted: " .. label_of(t) .. " is " .. status_of(t) .. " now.", "warning")
 		else
-			act(state, "interrupt", { "interrupt", data.address }, label_of(t))
+			act(state, "interrupt", hc.interrupt_args(data.address), label_of(t))
 		end
 	end
 end
@@ -2634,6 +2243,7 @@ tern.block.define("herd", {
 			end
 		end
 		local artifact_specs = artifacts.config()
+		local artifact_sig = artifacts.signature(artifact_specs)
 		remember_scope(run)
 		local filter = str(s.filter)
 		local state: State = {
@@ -2651,10 +2261,13 @@ tern.block.define("herd", {
 			machines = {},
 			remotes = 0,
 			loading = false,
+			pending_refresh = false,
+			pending_manual = false,
 			gen = 0,
 			scope_epoch = tern.now(),
 			fetched = nil,
 			last_stdout = nil,
+			last_age_render = os.time(),
 			problem = nil,
 			timer = nil,
 			filter = if filter and FILTER_LABEL[filter] then filter else "all",
@@ -2669,8 +2282,12 @@ tern.block.define("herd", {
 			details = {},
 			detail_timer = nil,
 			detail_busy = false,
+			pending_detail = nil,
+			pending_detail_force = nil,
+			artifact_specs = artifact_specs,
+			artifact_config_sig = artifact_sig,
 			artifact = {
-				epoch = 0, specs = artifact_specs, signature = artifacts.signature(artifact_specs),
+				epoch = 0, specs = artifact_specs, signature = artifact_sig,
 				matches = {}, loading = false, waiting = false,
 			},
 			viewer = { state = "none" },
@@ -2688,6 +2305,7 @@ tern.block.define("herd", {
 			logs = nil,
 			notice = nil,
 			requests = {},
+			request_timers = {},
 		}
 		running[cx.pane] = state
 		refresh(state)
@@ -2708,15 +2326,11 @@ tern.block.define("herd", {
 		local lay = layout(state, cx.cols)
 		local wide = lay.beside
 		local compact = lay.narrow
+		local c = tree.counts(state.terms)
 		local main: { Node } = { fixed(head_view(state)) }
 		if state.inbox then
 			table.insert(main, activity_view(state))
 		elseif state.terms then
-			-- The scoped manifest sheet bounds the real page flex column
-			-- to this window's main region. Natural-height chrome and the
-			-- card keep their measured sizes; the list uses what remains.
-			-- Its four-row minimum is a floor, never the normal height.
-			local c = counts(state)
 			table.insert(main, fixed(stats_view(state, c)))
 			local m = machines_view(state)
 			if m then
@@ -2725,8 +2339,6 @@ tern.block.define("herd", {
 			table.insert(main, fixed(tabs_view(state, c)))
 			local floor = list_floor(state)
 			local n = #state.rows
-			-- The list's natural height: the toolbar's line and the gap under
-			-- it are one row's worth, then the header and the rows.
 			local natural = table_h(n + 1)
 			local list_children: { Node } = {}
 			local toolbar = toolbar_view(state)
@@ -2742,8 +2354,6 @@ tern.block.define("herd", {
 			}, list_children)
 			local card, card_lines = detail_view(state, wide, cx.cols)
 			if wide then
-				-- The card's content is the floor of the shared row, not a
-				-- cap: longer facts must remain reachable in short panes.
 				local card_h = card_lines + 2
 				table.insert(main, ui.node("row", {
 					key = "view",
@@ -2754,8 +2364,6 @@ tern.block.define("herd", {
 					min = if floor then { h = math.max(floor, card_h) .. "lines" } else nil,
 				}, { list, card }))
 			else
-				-- Keep the selected terminal's facts and actions above the list
-				-- in narrow panes, where the list would push them off screen.
 				table.insert(main, fixed(card))
 				table.insert(main, list)
 			end
@@ -2772,17 +2380,16 @@ tern.block.define("herd", {
 			table.insert(main, ui.node("skeleton", { key = "stats", shape = "card", tiles = 4 }))
 			table.insert(main, ui.node("skeleton", { key = "view", shape = "rows", rows = 6 }))
 		end
-		local summary_counts = counts(state)
 		return {
 			main = ui.node("col", { role = "herd.console", herd_requests = state.requests,
 				herd_scope = state.run or "", herd_scopes = state.scopes, herd_generation = state.scope_epoch,
 				herd_cursor = state.cursor or "", herd_inbox = state.inbox,
 				herd_selection = state.artifact.epoch, herd_artifacts = state.artifact,
-				herd_hc = hc_path or "hc", herd_viewer = state.viewer,
+				herd_hc = hc.resolved_path(), herd_viewer = state.viewer,
 				herd_viewer_owner = state.viewer_owner or "",
 				herd_activity = state.activity, herd_unread = state.unread,
-				herd_summary = { working = summary_counts.working or 0, blocked = summary_counts.blocked or 0,
-					errors = summary_counts.error or 0, unread = state.unread, run = state.run or "" } }, {
+				herd_summary = { working = c.working, blocked = c.blocked,
+					errors = c.errors, unread = state.unread, run = state.run or "" } }, {
 				ui.node("col", { key = "page", role = "herd.page", gap = "lg" }, main),
 			}),
 			dock = if state.terms or state.notice or state.inbox then dock_view(state, compact) else nil,
@@ -2820,23 +2427,23 @@ tern.block.define("herd", {
 		elseif key.name == "end" or k == "G" then
 			move(state, #state.rows)
 		elseif key.name == "enter" or k == "o" then
-			ask_window(state, cx, "watch")
+			ask_window(state, "watch")
 		elseif k == "a" then
-			ask_window(state, cx, "attach")
+			ask_window(state, "attach")
 		elseif k == "p" then
-			ask_window(state, cx, "float")
+			ask_window(state, "float")
 		elseif k == "d" then
-			ask_window(state, cx, "dock")
+			ask_window(state, "dock")
 		elseif k == "z" then
-			ask_window(state, cx, "park")
+			ask_window(state, "park")
 		elseif k == "l" then
 			read_logs(state)
 		elseif k == "s" then
-			ask_window(state, cx, "send")
+			ask_window(state, "send")
 		elseif k == "x" then
-			ask_window(state, cx, "interrupt")
+			ask_window(state, "interrupt")
 		elseif k == "w" then
-			ask_window(state, cx, "worktree")
+			ask_window(state, "worktree")
 		elseif k == "f" then
 			toggle_subtree(state)
 		elseif k == "h" then
@@ -2846,15 +2453,17 @@ tern.block.define("herd", {
 		elseif k == "n" then
 			on_action(state, cx, "start_agent")
 		elseif k == "u" then
-			ask_window(state, cx, "scope")
+			ask_window(state, "scope")
 		elseif k == "r" then
 			refresh(state, true)
-			sync_activity()
+			sync_activity(state)
 		elseif key.name == "escape" then
-			-- Back out one layer: inbox, logs, then focus.
 			if state.inbox then
-				state.inbox = false
-				state.clear_armed = nil
+				if state.clear_armed then
+					state.clear_armed = nil
+				else
+					state.inbox = false
+				end
 			elseif state.logs then
 				state.logs = nil
 			elseif state.subtree then
@@ -2871,8 +2480,6 @@ tern.block.define("herd", {
 
 	event = function(state: State, ev: UiEvent, cx: BlockCx)
 		if ev.ev == "action" and type(ev.act) == "string" then
-			-- View actions arrive split into act and value; an event the window
-			-- half sends with `session:event` keeps `name=value` whole.
 			local name, value = string.match(ev.act, "^([%w_]+)=(.*)$")
 			if name then
 				on_action(state, cx, name, value)
@@ -2885,10 +2492,10 @@ tern.block.define("herd", {
 			end
 		elseif (ev.ev == "select" or ev.ev == "activate") and type(ev.item) == "string" then
 			for i, r in state.rows do
-				if r.t.address == ev.item then
+				if r.term.address == ev.item then
 					move(state, i)
 					if ev.ev == "activate" then
-						ask_window(state, cx, "watch")
+						ask_window(state, "watch")
 					end
 					break
 				end
