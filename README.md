@@ -19,7 +19,7 @@ Watch and steer [herdr-core](https://herdr.dev) terminals and coding agents from
 - Full `hc 0.1.18` control plane: start agents from resolved CLIs, `hc templates`, Shell, or custom commands (`n` or `N` in the selected worktree), send prompts (`s`), send quick-unblock keys (`e`), edit labels (`L`), interrupt (`x`), kill (`K`), remove finished terminals (`R`), and prune finished rows in scope.
 - Reused read-only Watch viewers (full-width tinted tabs for agents, right splits for plain terminals), instant `float_moved` sync, explicit float/dock/park controls, **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`), and separate writable Attach panes.
 - Configurable local Report, Review, and Brief links opened as native Tern documents; Review selects the newest file by modification time on Linux and Windows.
-- Native Tern 0.9.45 integrations: dedicated **Herd** status-bar widget (`text`, `ring`, `bar`, `graph`) with an interactive hover card (`Watch` and `Stop` buttons), aggregate tab status via `BlockCx:status`, a **Start Herd agent in this folder** button in the Files pane, Carly context/exports (`summary`, `open`), and **Ask Carly** for blocked or errored terminals.
+- Native Tern 0.9.45+ integrations: dedicated **Herd** status-bar widget (`text`, `ring`, `bar`, `graph`) with an interactive hover card (`Watch` and `Stop` buttons) and a click-to-toggle floating status-bar popover (`plugin.herd.toggle_popup` on Tern 1.0+ with `All`/`Attention`/`Idle` filters, `Watch`, confirmed `Stop`, `Refresh`, `Start`, and `Console`), aggregate tab status via `BlockCx:status`, a **Start Herd agent in this folder** button in the Files pane, Carly context/exports (`summary`, `open`), and **Ask Carly** for blocked or errored terminals.
 - Transition toasts, a mute switch, legacy plugin status segment support, responsive narrow layouts, remote-machine warnings, and stale-list retention when `hc` stops answering.
 
 See [the plugin guide](plugins/herd/README.md) for full behavior and limits, and [CHANGELOG.md](CHANGELOG.md) for changes.
@@ -67,7 +67,7 @@ tern plugin link plugins/herd
 tern plugin list --json
 ```
 
-Expect Herd `0.5.0`, `status: "ready"`, and `problems: []`. Linking uses the files in place; each save hot-reloads the live plugin. After updating the checkout:
+Expect Herd `0.6.0`, `status: "ready"`, and `problems: []`. Linking uses the files in place; each save hot-reloads the live plugin. After updating the checkout:
 
 ```sh
 tern plugin reload herd
@@ -136,7 +136,7 @@ change observed between polls, or `age unknown` when neither source is available
 | r | Refresh now (also force-refreshes selected details and local artifacts) |
 | Esc | Exit search typing, cancel armed clear, close Activity, close logs, clear search, or clear subtree focus |
 
-Palette commands include **Open herd console** (`plugin.herd.open`), **Start herd agent…** (`plugin.herd.start_agent`), **Choose Herd run scope** (`plugin.herd.scope`), **Next / Previous Herd terminal that needs you** (`plugin.herd.next_needs`, `plugin.herd.previous_needs`), **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`), and **Configure Herd artifacts** (`plugin.herd.artifacts`). Tern's Files pane also shows a **Start Herd agent in this folder** header button.
+Palette commands include **Open herd console** (`plugin.herd.open`), **Toggle Herd popup** (`plugin.herd.toggle_popup`), **Start herd agent…** (`plugin.herd.start_agent`), **Choose Herd run scope** (`plugin.herd.scope`), **Next / Previous Herd terminal that needs you** (`plugin.herd.next_needs`, `plugin.herd.previous_needs`), **Tile Herd Watch viewers** (`plugin.herd.tile_watchers`), and **Configure Herd artifacts** (`plugin.herd.artifacts`). Tern's Files pane also shows a **Start Herd agent in this folder** header button.
 
 ## How it works
 
@@ -211,11 +211,13 @@ The harness copies the plugin, pins a fake `hc`, isolates Tern's config/state/da
 
 | Path | What |
 |---|---|
-| `plugins/herd/plugin.toml` | Installable plugin manifest and version (`0.5.0`) |
-| `plugins/herd/host.luau` | Polling, state machine, status widget, details, rendering, and terminal actions |
+| `plugins/herd/plugin.toml` | Installable plugin manifest and version (`0.6.0`) |
+| `plugins/herd/host.luau` | Polling, state machine, status widget, popup RPCs, details, rendering, and terminal actions |
 | `plugins/herd/hc.luau` | Typed `hc` CLI adapter, binary resolution, JSON parsers, and argv builders |
 | `plugins/herd/tree.luau` | Pure tree, filter, search, sort, collapse, counts, and responsive column layout engine |
-| `plugins/herd/window.luau` | Palette commands, shortcuts, splits, Watch tiling, Files button, Carly integration, dialogs, and status segment |
+| `plugins/herd/window.luau` | Palette commands, shortcuts, popup mount, splits, Watch tiling, Files button, Carly integration, dialogs, and status segment |
+| `plugins/herd/popup.luau` | Pure UI status-bar popover for live terminal counts, filtering, Watch, and confirmed Stop |
+| `plugins/herd/popup.css` | Scoped stylesheet for the status-bar popover |
 | `plugins/herd/common.luau` | Shared constants, executable candidates, normalized agent icons, and path/quoting helpers |
 | `plugins/herd/activity.luau` | Shared bounded activity metadata, transition baselines, and unread state |
 | `plugins/herd/herd.css` | Scoped responsive layout and light/dark theme styling |

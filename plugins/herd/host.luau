@@ -3637,12 +3637,12 @@ local function build_widget_view(): (WidgetView?, string)
 	local fp_parts: { string } = { text, tone, tostring(math.floor(value * 100)), tostring(widget_series_seq) }
 	for _, row in card do
 		local act_count = if row.actions then #row.actions else 0
-		table.insert(fp_parts, (row.id or "") .. ":" .. (row.label or "") .. ":" .. row.text .. ":" .. (row.tone or "") .. ":" .. tostring(act_count))
+		table.insert(fp_parts, (row.id or "") .. ":" .. (row.label or "") .. ":" .. (row.text or "") .. ":" .. (row.tone or "") .. ":" .. tostring(act_count))
 	end
 	local view: WidgetView = {
 		text = text,
 		tone = tone,
-		command = common.OPEN_ACTION,
+		command = common.POPUP_ACTION,
 		value = value,
 		series = if #widget_series > 0 then table.clone(widget_series) else nil,
 		card = if #card > 0 then card else nil,
@@ -3673,37 +3673,27 @@ if tern.chrome and tern.chrome.widget then
 	})
 end
 
-tern.on("widget_action", function(ev: WidgetActionEvent)
-	if ev.widget ~= "herd" or (ev.act ~= "watch" and ev.act ~= "interrupt") then
-		return
-	end
-	local addr = widget_row_map[ev.row] or ev.row
-	if addr == "" then
-		return
-	end
-	local target_console: State? = nil
+local function find_console_with_address(addr: string): State?
 	local picked = pick_widget_console()
 	if picked and picked.by_addr[addr] then
-		target_console = picked
-	else
-		local states: { State } = {}
-		for _, st in running do
-			table.insert(states, st)
-		end
-		table.sort(states, function(a: State, b: State): boolean
-			return a.cx.pane < b.cx.pane
-		end)
-		for _, st in states do
-			if alive(st) and st.by_addr[addr] then
-				target_console = st
-				break
-			end
+		return picked
+	end
+	local states: { State } = {}
+	for _, st in running do
+		table.insert(states, st)
+	end
+	table.sort(states, function(a: State, b: State): boolean
+		return a.cx.pane < b.cx.pane
+	end)
+	for _, st in states do
+		if alive(st) and st.by_addr[addr] then
+			return st
 		end
 	end
-	if target_console == nil then
-		return
-	end
-	local st = target_console :: State
+	return nil
+end
+
+local function reveal_and_select(st: State, addr: string): boolean
 	local visible = not st.inbox and select_address(st, addr)
 	if not visible then
 		st.inbox = false
@@ -3718,8 +3708,305 @@ tern.on("widget_action", function(ev: WidgetActionEvent)
 		rebuild(st)
 		visible = select_address(st, addr)
 	end
-	if visible then
+	return visible
+end
+
+tern.on("widget_action", function(ev: WidgetActionEvent)
+	if ev.widget ~= "herd" or (ev.act ~= "watch" and ev.act ~= "interrupt") then
+		return
+	end
+	local addr = widget_row_map[ev.row] or ev.row
+	if addr == "" then
+		return
+	end
+	local target_console = find_console_with_address(addr)
+	if target_console == nil then
+		return
+	end
+	local st = target_console :: State
+	if reveal_and_select(st, addr) then
 		ask_window(st, ev.act)
 	end
 	st.cx:render()
+end)
+
+type PopupCounts = {
+	all: number,
+	working: number,
+	blocked: number,
+	errors: number,
+	idle: number,
+}
+
+type PopupTerm = {
+	address: string,
+	label: string,
+	agent: string,
+	status: string,
+	tone: string,
+	desc: string,
+	cwd: string,
+	turn: number?,
+	canStop: boolean,
+}
+
+type PopupSnapshot = {
+	ok: boolean,
+	loading: boolean?,
+	error: string?,
+	run: string,
+	unread: number,
+	counts: PopupCounts,
+	terms: { PopupTerm },
+}
+
+local function popup_interruptible(t: Term): boolean
+	local s = status_of(t)
+	return t.state == "live" and (s == "working" or s == "blocked")
+end
+
+local function popup_tone_for(s: string): string
+	if s == "error" then
+		return "error"
+	elseif s == "blocked" then
+		return "warn"
+	elseif s == "working" then
+		return "accent"
+	elseif s == "done" then
+		return "ok"
+	end
+	return "muted"
+end
+
+local function build_popup_terms(raw_terms: { Term }, details: { [string]: Detail }?): ({ PopupTerm }, PopupCounts)
+	local c = tree.counts(raw_terms)
+	local counts: PopupCounts = {
+		all = c.all,
+		working = c.working,
+		blocked = c.blocked,
+		errors = c.errors,
+		idle = math.max(0, c.all - c.working - c.blocked - c.errors),
+	}
+	local sorted = table.clone(raw_terms)
+	table.sort(sorted, function(a: Term, b: Term): boolean
+		local ra = WIDGET_URGENCY[status_of(a)] or 8
+		local rb = WIDGET_URGENCY[status_of(b)] or 8
+		if ra ~= rb then
+			return ra < rb
+		end
+		return a.address < b.address
+	end)
+	local out: { PopupTerm } = {}
+	for _, t in sorted do
+		local s = status_of(t)
+		local detail = if details then details[t.address] else nil
+		local info = if detail then detail.info else nil
+		local msg = if info and info.status_msg then clean_inline(info.status_msg, 120) else nil
+		local desc = if msg and msg ~= "" then msg
+			elseif t.cwd ~= "" then short_leaf(t.cwd)
+			else ""
+		table.insert(out, {
+			address = t.address,
+			label = clip_utf8_plain(short_of(t), 64),
+			agent = t.agent,
+			status = s,
+			tone = popup_tone_for(s),
+			desc = clip_utf8_plain(desc, 160),
+			cwd = if t.cwd ~= "" then tilde(t.cwd) else "",
+			turn = t.turn,
+			canStop = popup_interruptible(t),
+		})
+	end
+	return out, counts
+end
+
+local function build_popup_snapshot_from_console(console: State): PopupSnapshot
+	local empty_counts: PopupCounts = { all = 0, working = 0, blocked = 0, errors = 0, idle = 0 }
+	if console.terms == nil then
+		if console.problem ~= nil then
+			return {
+				ok = false,
+				error = console.problem.text,
+				run = console.run or "",
+				unread = console.unread or 0,
+				counts = empty_counts,
+				terms = {},
+			}
+		end
+		return {
+			ok = true,
+			loading = true,
+			run = console.run or "",
+			unread = console.unread or 0,
+			counts = empty_counts,
+			terms = {},
+		}
+	end
+	local popup_terms, counts = build_popup_terms(console.terms, console.details)
+	return {
+		ok = true,
+		error = if console.problem then console.problem.text else nil,
+		run = console.run or "",
+		unread = console.unread or 0,
+		counts = counts,
+		terms = popup_terms,
+	}
+end
+
+local function reply_message(ev: any, payload: any)
+	if type(ev) == "table" or type(ev) == "userdata" then
+		pcall(function()
+			ev:reply(payload)
+		end)
+	end
+end
+
+local function fetch_popup_snapshot_oneshot(ev: any)
+	local spawn_error = hc.run({ "ls", "--json" }, LS_TIMEOUT_MS, function(result: ProcessResult)
+		if result.status ~= 0 then
+			reply_message(ev, { ok = false, error = hc.failure(result, "hc ls", LS_TIMEOUT_MS).text })
+			return
+		end
+		local payload, parse_err = hc.parse_list(result.stdout)
+		if payload == nil then
+			reply_message(ev, { ok = false, error = parse_err or "hc ls printed something other than its JSON list." })
+			return
+		end
+		local popup_terms, counts = build_popup_terms(payload.terms, nil)
+		reply_message(ev, {
+			ok = true,
+			run = "",
+			unread = activity.unread(nil),
+			counts = counts,
+			terms = popup_terms,
+		})
+	end)
+	if spawn_error then
+		reply_message(ev, { ok = false, error = "Tern could not start hc: " .. spawn_error })
+	end
+end
+
+local function execute_popup_interrupt(addr: string, label: string, console: State?, ev: any)
+	local spawn_error = hc.run(hc.interrupt_args(addr), ACT_TIMEOUT_MS, function(result: ProcessResult)
+		if result.status == 0 then
+			if console and alive(console) then
+				set_notice(console, "Interrupted " .. label .. ".", "success")
+				console.cx:render()
+				if console.loading then
+					console.pending_refresh = true
+				end
+				refresh(console, true)
+			end
+			reply_message(ev, { ok = true })
+		else
+			local err = hc.failure(result, "hc interrupt", ACT_TIMEOUT_MS).text
+			if console and alive(console) then
+				set_notice(console, err, "error")
+				console.cx:render()
+			end
+			reply_message(ev, { ok = false, error = err })
+		end
+	end)
+	if spawn_error then
+		local err = "Tern could not start hc: " .. spawn_error
+		if console and alive(console) then
+			set_notice(console, err, "error")
+			console.cx:render()
+		end
+		reply_message(ev, { ok = false, error = err })
+	end
+end
+
+(tern.on :: any)("message", function(ev: any): any
+	if (type(ev) ~= "table" and type(ev) ~= "userdata") or type(ev.data) ~= "table" then
+		return nil
+	end
+	local data = ev.data
+	local op = data.op
+	if op == "popup_snapshot" then
+		local console = pick_widget_console()
+		if console ~= nil then
+			return build_popup_snapshot_from_console(console)
+		end
+		fetch_popup_snapshot_oneshot(ev)
+		return nil
+	elseif op == "popup_refresh" then
+		local console = pick_widget_console()
+		if console ~= nil then
+			refresh(console, true)
+			sync_activity(console)
+			return build_popup_snapshot_from_console(console)
+		end
+		fetch_popup_snapshot_oneshot(ev)
+		return nil
+	elseif op == "popup_watch" then
+		local addr = data.address
+		if type(addr) ~= "string" or addr == "" then
+			return { ok = false, error = "Missing terminal address." }
+		end
+		local target_console = find_console_with_address(addr)
+		if target_console ~= nil then
+			local st = target_console :: State
+			if reveal_and_select(st, addr) then
+				ask_window(st, "watch")
+				st.cx:render()
+				return { ok = true, delegated = true }
+			end
+		end
+		return { ok = true, delegated = false, address = addr, hc = hc.resolved_path() }
+	elseif op == "popup_interrupt" then
+		local addr = data.address
+		if type(addr) ~= "string" or addr == "" then
+			return { ok = false, error = "Missing terminal address." }
+		end
+		local target_console = find_console_with_address(addr)
+		if target_console ~= nil then
+			local st = target_console :: State
+			local t = st.by_addr[addr]
+			if t == nil then
+				return { ok = false, error = addr .. " left the list." }
+			end
+			if not popup_interruptible(t) then
+				return { ok = false, error = label_of(t) .. " is " .. status_of(t) .. "; only working or blocked terminals can be interrupted." }
+			end
+			execute_popup_interrupt(addr, label_of(t), st, ev)
+			return nil
+		end
+		local spawn_error = hc.run({ "ls", "--json" }, LS_TIMEOUT_MS, function(result: ProcessResult)
+			if result.status ~= 0 then
+				reply_message(ev, { ok = false, error = hc.failure(result, "hc ls", LS_TIMEOUT_MS).text })
+				return
+			end
+			local payload, parse_err = hc.parse_list(result.stdout)
+			if payload == nil then
+				reply_message(ev, { ok = false, error = parse_err or "Could not verify terminal status." })
+				return
+			end
+			local found: Term? = nil
+			for _, t in payload.terms do
+				if t.address == addr then
+					found = t
+					break
+				end
+			end
+			if found == nil then
+				reply_message(ev, { ok = false, error = addr .. " is no longer in hc ls." })
+				return
+			end
+			local term = found :: Term
+			if not popup_interruptible(term) then
+				reply_message(ev, {
+					ok = false,
+					error = label_of(term) .. " is " .. status_of(term) .. "; only working or blocked terminals can be interrupted.",
+				})
+				return
+			end
+			execute_popup_interrupt(addr, label_of(term), nil, ev)
+		end)
+		if spawn_error then
+			reply_message(ev, { ok = false, error = "Tern could not start hc: " .. spawn_error })
+		end
+		return nil
+	end
+	return nil
 end)

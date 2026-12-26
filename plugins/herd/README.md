@@ -189,7 +189,7 @@ then the lowest pane id. The reused console keeps its saved run scope.
 
 While a Herd block is open, the plugin publishes live status in three native places:
 
-- **Status-bar widget (`Herd`)**: registered via `tern.chrome.widget("herd", ...)` from the host half, supporting **text**, **ring**, **bar**, and **graph** styles with a 60-sample rolling activity history and an interactive hover card listing up to 12 blocked, errored, or working terminals with inline **Watch** and **Stop** buttons.
+- **Status-bar widget (`Herd`)**: registered via `tern.chrome.widget("herd", ...)` from the host half, supporting **text**, **ring**, **bar**, and **graph** styles with a 60-sample rolling activity history and an interactive hover card listing up to 12 blocked, errored, or working terminals with inline **Watch** and **Stop** buttons. Clicking the widget (or running **Toggle Herd popup**, `plugin.herd.toggle_popup`) toggles a floating `statusbar.popover` panel (`popup.luau` / `popup.css`) showing live `hc` terminal/agent counts, local **All** / **Attention** / **Idle** filter tabs, **Watch**, confirmed **Stop** (only for `working` or `blocked` terminals, rechecked on the host without `--force`), **Refresh**, **Start**, and **Console** actions. On Tern versions without `tern.ui.mount` or `cx.hosts:send`, clicking the widget falls back to **Open herd console**.
 - **Tab and Agents indicator**: the block calls `cx:status` with its aggregate state (`error`, `blocked`, `working`, `done`, or `idle`) whenever counts change.
 - **Legacy plugin status segment**: `herd N working` (`· M blocked`, `· K error`, `· U unread`) remains available in the **Plugin segments** widget; clicking it focuses the block.
 

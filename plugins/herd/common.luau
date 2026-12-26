@@ -5,6 +5,7 @@ local M = {}
 
 M.KIND = "herd.herd"
 M.OPEN_ACTION = "plugin.herd.open"
+M.POPUP_ACTION = "plugin.herd.toggle_popup"
 
 export type AgentOption = {
 	id: string,

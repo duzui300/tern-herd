@@ -9,6 +9,7 @@ in the same commit; see [AGENTS.md](AGENTS.md#releases).
 
 ### Added
 
+- Interactive **Herd** status-bar popover (`plugin.herd.toggle_popup`): clicking the Herd widget toggles a floating popup showing live terminal/agent status counts, **All** / **Attention** / **Idle** filters, **Watch**, confirmed **Stop** (rechecked for `working`/`blocked` terminals without `--force`), **Refresh**, **Start**, and **Console** controls, falling back to **Open herd console** on older Tern versions.
 - Live inline search (`/`) filtering terminals by name, address, agent, status, worktree, machine, and parent while retaining ancestor rows in tree mode.
 - Collapsible tree branches (`Space`, `Left`, `Right`) with collapsed descendant counts (`+N`), sort mode cycling (`S`: Tree, Urgency, Turns, Name), clipboard copy (`c` address, `C` worktree, and Copy logs), jump to parent (`P`), and per-row right-click context menus.
 - Extended `hc` control plane: quick-unblock **Send keys…** (`e`), confirmed **Kill…** (`K`), finished terminal **Remove** and confirmed **Prune finished…** (`R`), terminal **Label…** editing (`L`), **Start agent…** discovery of `hc templates` plus Shell and Custom command, **Start agent here…** in the selected local worktree (`N`), and **Live-tail logs** (`t`, 1.5 s refresh) with `40`/`120`/`300` line depth cycling.

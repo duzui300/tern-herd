@@ -1048,7 +1048,7 @@ end
 tern.on("pane_created", wake_requests)
 tern.on("focus", wake_requests)
 tern.on("tab_created", wake_requests)
-tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
+tern.on("pane_closed", function(ev: { pane: number }, cx: WindowCx)
 	local _, why = viewers.forget(cx, ev.pane)
 	if why then cx:toast("error", "Could not forget a closed viewer", why) end
 	wake_requests(ev, cx)
@@ -1215,3 +1215,324 @@ if tern.carly then
 		return open_herd(cx)
 	end)
 end
+
+-- Interactive status-bar popover (Tern >= 0.9.61), falling back to open_herd on older Tern.
+local POPUP_MOUNT_ID = "herd-popup"
+local POPUP_POLL_MS = 2000
+local POPUP_TIMEOUT_MS = 8000
+
+local popup_open = false
+local popup_timer: TimerHandle? = nil
+local popup_gen = 0
+local popup_inflight = false
+local popup_model: { [string]: any }? = nil
+
+local function has_popup_ui(): boolean
+	local u: any = (tern :: any).ui
+	return (type(u) == "table" or type(u) == "userdata")
+		and type(u.mount) == "function"
+		and type(u.update) == "function"
+		and type(u.unmount) == "function"
+end
+
+local function stop_popup_timer()
+	if popup_timer then
+		popup_timer:cancel()
+		popup_timer = nil
+	end
+end
+
+local function close_popup(do_unmount: boolean)
+	popup_open = false
+	popup_gen += 1
+	popup_inflight = false
+	stop_popup_timer()
+	if do_unmount and has_popup_ui() then
+		pcall(function()
+			((tern :: any).ui).unmount(POPUP_MOUNT_ID)
+		end)
+	end
+end
+
+local function initial_popup_model(): { [string]: any }
+	local s = summary
+	return {
+		loading = true,
+		run = if s then s.run else "",
+		unread = if s then s.unread else 0,
+		counts = {
+			all = if s then s.working + s.blocked + s.errors else 0,
+			working = if s then s.working else 0,
+			blocked = if s then s.blocked else 0,
+			errors = if s then s.errors else 0,
+			idle = 0,
+		},
+		terms = {},
+		error = nil,
+	}
+end
+
+local function push_popup_model(model: { [string]: any })
+	if not popup_open then
+		return
+	end
+	popup_model = model
+	local ok = pcall(function()
+		((tern :: any).ui).update(POPUP_MOUNT_ID, model)
+	end)
+	if not ok then
+		close_popup(false)
+	end
+end
+
+local function send_popup_host(
+	cx: WindowCx,
+	payload: { [string]: any },
+	done: (res: any, err: string?, wcx: WindowCx?) -> ()
+)
+	local hosts: any = cx.hosts
+	if type(hosts) ~= "table" and type(hosts) ~= "userdata" then
+		done(nil, "Host messaging is unavailable.", cx)
+		return
+	end
+	local ok, awaitable = pcall(function(): any
+		return hosts:send(nil, payload, { timeout_ms = POPUP_TIMEOUT_MS })
+	end)
+	if not ok or awaitable == nil then
+		done(nil, if not ok then tostring(awaitable) else "Host messaging is unavailable.", cx)
+		return
+	end
+	awaitable:next(function(res: any, err: string?, wcx: WindowCx?)
+		done(res, err, wcx)
+	end)
+end
+
+local function apply_popup_snapshot(gen: number, res: any, err: string?)
+	if not popup_open or gen ~= popup_gen then
+		return
+	end
+	local prev = popup_model or initial_popup_model()
+	local fallback_counts = prev.counts or { all = 0, working = 0, blocked = 0, errors = 0, idle = 0 }
+	if err ~= nil or type(res) ~= "table" then
+		push_popup_model({
+			loading = false,
+			run = prev.run or "",
+			unread = prev.unread or 0,
+			counts = fallback_counts,
+			terms = prev.terms or {},
+			error = err or "No response from Herd host.",
+		})
+		return
+	end
+	if res.ok ~= true then
+		push_popup_model({
+			loading = false,
+			run = if type(res.run) == "string" then res.run else (prev.run or ""),
+			unread = if type(res.unread) == "number" then res.unread else (prev.unread or 0),
+			counts = if type(res.counts) == "table" then res.counts else fallback_counts,
+			terms = if type(res.terms) == "table" then res.terms else (prev.terms or {}),
+			error = if type(res.error) == "string" and res.error ~= "" then res.error else "Could not load Herd terminals.",
+		})
+		return
+	end
+	push_popup_model({
+		loading = res.loading == true,
+		run = if type(res.run) == "string" then res.run else "",
+		unread = if type(res.unread) == "number" then res.unread else 0,
+		counts = if type(res.counts) == "table" then res.counts else fallback_counts,
+		terms = if type(res.terms) == "table" then res.terms else {},
+		error = if type(res.error) == "string" and res.error ~= "" then res.error else nil,
+	})
+end
+
+local function fetch_popup_snapshot(cx: WindowCx, op: string)
+	if not popup_open then
+		return
+	end
+	if op == "popup_snapshot" and popup_inflight then
+		return
+	end
+	popup_inflight = true
+	local gen = popup_gen
+	send_popup_host(cx, { op = op }, function(res: any, err: string?, _wcx: WindowCx?)
+		if gen == popup_gen then
+			popup_inflight = false
+		end
+		apply_popup_snapshot(gen, res, err)
+	end)
+end
+
+local function schedule_popup_poll()
+	stop_popup_timer()
+	if not popup_open then
+		return
+	end
+	local gen = popup_gen
+	popup_timer = tern.timer(POPUP_POLL_MS, function(tcx: WindowCx?)
+		popup_timer = nil
+		if not popup_open or gen ~= popup_gen then
+			return
+		end
+		if tcx then
+			fetch_popup_snapshot(tcx, "popup_snapshot")
+		end
+		schedule_popup_poll()
+	end)
+end
+
+local function popup_term_is_agent(addr: string): boolean
+	local model = popup_model
+	if model == nil or type(model.terms) ~= "table" then
+		return false
+	end
+	for _, t in model.terms do
+		if type(t) == "table" and t.address == addr then
+			if type(t.turn) == "number" and t.turn > 0 then
+				return true
+			end
+			if type(t.agent) == "string" then
+				local key = common.agent_key(t.agent)
+				if common.AGENT_NAMES[key] then
+					return true
+				end
+				for _, prefix in { "claude-", "codex-", "hermes-", "antigravity-", "opencode-", "gemini-" } do
+					if string.sub(key, 1, #prefix) == prefix then
+						return true
+					end
+				end
+			end
+			return false
+		end
+	end
+	return false
+end
+
+local function open_standalone_watch(cx: WindowCx, addr: string, binary: string, agent: boolean)
+	local win = tern.runtime.os == "windows"
+	local line = common.quote(binary, win) .. " attach --observe --history 200 " .. common.quote(addr, win)
+	local pane: number?
+	if agent then
+		pane = cx.layout:new_tab({ command = line }, { focus = true })
+	else
+		local focused = cx.session:focused()
+		if focused then
+			pane = cx.layout:split(focused, "right", { command = line }, { focus = true })
+		else
+			pane = cx.layout:new_tab({ command = line }, { focus = true })
+		end
+	end
+	if pane == nil then
+		cx:toast("error", "Could not open Watch for " .. addr, line)
+		return
+	end
+	if agent then
+		local info = cx.session:pane(pane)
+		if info and info.tab then
+			local tab_id = info.tab :: number
+			cx.layout:name_tab(tab_id, "Watch " .. addr)
+			pcall(function() cx.layout:color_tab(tab_id, "blue") end)
+		end
+	end
+end
+
+local function on_popup_event(ev: { key: string, ev: string, value: string, [string]: any }, cx: WindowCx)
+	local act = if type(ev) == "table" and type(ev.ev) == "string" then ev.ev else ""
+	local val = if type(ev) == "table" and type(ev.value) == "string" then ev.value else ""
+	if act == "close" then
+		close_popup(true)
+	elseif act == "open-console" then
+		close_popup(true)
+		open_herd(cx)
+	elseif act == "start-agent" then
+		close_popup(true)
+		open_herd(cx, "start_agent")
+	elseif act == "refresh" then
+		fetch_popup_snapshot(cx, "popup_refresh")
+	elseif act == "watch" then
+		if val == "" then
+			return
+		end
+		local addr = val
+		local is_agent = popup_term_is_agent(addr)
+		send_popup_host(cx, { op = "popup_watch", address = addr }, function(res: any, err: string?, wcx: WindowCx?)
+			local acx = wcx or cx
+			if err ~= nil or type(res) ~= "table" or res.ok ~= true then
+				local why = err or (if type(res) == "table" and type(res.error) == "string" then res.error else nil)
+				acx:toast("error", "Could not open Watch for " .. addr, why)
+				return
+			end
+			if res.delegated == true then
+				wake_requests(nil, acx)
+			else
+				local binary = if type(res.hc) == "string" and res.hc ~= "" then res.hc else (common.HC[1] or "hc")
+				open_standalone_watch(acx, addr, binary, is_agent)
+			end
+			close_popup(true)
+		end)
+	elseif act == "interrupt" then
+		if val == "" then
+			return
+		end
+		local addr = val
+		local gen = popup_gen
+		send_popup_host(cx, { op = "popup_interrupt", address = addr }, function(res: any, err: string?, wcx: WindowCx?)
+			local acx = wcx or cx
+			if err ~= nil or type(res) ~= "table" or res.ok ~= true then
+				local why = err or (if type(res) == "table" and type(res.error) == "string" then res.error else "Interrupt failed.")
+				acx:toast("error", "Could not interrupt " .. addr, why)
+			else
+				acx:toast("success", "Interrupted " .. addr, nil)
+			end
+			if popup_open and gen == popup_gen then
+				fetch_popup_snapshot(acx, "popup_refresh")
+			end
+		end)
+	end
+end
+
+local function toggle_popup(cx: WindowCx)
+	local hosts: any = cx.hosts
+	local can_send = (type(hosts) == "table" or type(hosts) == "userdata") and type(hosts.send) == "function"
+	if not has_popup_ui() or not can_send then
+		open_herd(cx)
+		return
+	end
+	if popup_open then
+		close_popup(true)
+		return
+	end
+	popup_open = true
+	popup_gen += 1
+	popup_inflight = false
+	local model = initial_popup_model()
+	popup_model = model
+	local ok = pcall(function()
+		((tern :: any).ui).mount(POPUP_MOUNT_ID, {
+			ui = "popup",
+			slot = "statusbar.popover",
+			model = model,
+			event = on_popup_event,
+			closed = function(_reason: any, _err: string?, _wcx: WindowCx)
+				close_popup(false)
+			end,
+		})
+	end)
+	if not ok then
+		close_popup(false)
+		open_herd(cx)
+		return
+	end
+	fetch_popup_snapshot(cx, "popup_snapshot")
+	schedule_popup_poll()
+end
+
+tern.command({
+	id = "toggle_popup",
+	title = "Toggle Herd popup",
+	icon = "users",
+	run = toggle_popup,
+})
+
+tern.on("unload", function()
+	close_popup(false)
+end)

@@ -15,7 +15,9 @@ stop an agent.
 | `plugins/herd/host.luau` | Polling, state machine, widget, details, activity inbox, rendering, guarded actions |
 | `plugins/herd/hc.luau` | Typed `hc` CLI adapter: binary resolution, JSON parsers, and argv builders |
 | `plugins/herd/tree.luau` | Pure tree, filter, search, sort, collapse, counts, and column layout engine |
-| `plugins/herd/window.luau` | Palette commands, key bindings, mailbox actions, splits, dialogs, Files button, Carly, status segment |
+| `plugins/herd/window.luau` | Palette commands, key bindings, popup mount, mailbox actions, splits, dialogs, Files button, Carly, status segment |
+| `plugins/herd/popup.luau` | Pure UI status-bar popover (`statusbar.popover`) with filters, Watch, and confirmed Stop |
+| `plugins/herd/popup.css` | Scoped styles for the status-bar popover |
 | `plugins/herd/common.luau` | Shared constants, the single `M.HC` candidate list, agent icon normalization, quoting and paths |
 | `plugins/herd/activity.luau` | Shared capped metadata ledger, transition deduplication and read state |
 | `plugins/herd/viewers.luau` | Bounded pane-id registry for read-only/writable viewers and verified host/session ownership |
